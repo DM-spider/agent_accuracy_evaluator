@@ -13,6 +13,8 @@ def main():
     parser.add_argument("--cases", default="", help="Comma-separated case IDs; default first 10 numeric cases")
     args = parser.parse_args()
     st = bootstrap()
+    if (st["settings"].get("platform") or {}).get("enabled"):
+        parser.error("智能体工作台测评使用浏览器登录态，请从测评首页发起")
     try:
         created = create_run(CreateRunBody(case_ids=args.cases.split(",") if args.cases else None))
     except HTTPException as exc:

@@ -1,9 +1,11 @@
 async function api(path, options) {
   const res = await fetch(path, Object.assign({ headers: { "Content-Type": "application/json" } }, options));
   if (!res.ok) {
-    let detail = res.statusText;
-    try { detail = JSON.stringify((await res.json()).detail); } catch (e) {}
-    throw new Error(detail);
+    let detail;
+    try { detail = (await res.json()).detail; } catch (e) {}
+    const error = new Error(detail?.message || (detail && JSON.stringify(detail)) || res.statusText);
+    error.code = detail?.code;
+    throw error;
   }
   const type = res.headers.get("content-type") || "";
   if (type.includes("application/json")) return res.json();
@@ -330,10 +332,194 @@ function bindLlmDiff(panel) {
   });
 }
 
+const platformSessionKey = "evaluator.platformSession";
+let platformState = null;
+let platformBusy = false;
+let creationRequestId = null;
+let loginChallengeId = null;
+let captchaLoading = false;
+
+function platformPendingSessions(platform) {
+  return Array.isArray(platform.pending_sessions) ? platform.pending_sessions : [];
+}
+
+function platformStatusMatchesBackend(platform) {
+  return typeof platform.password_login_available === "boolean"
+    && Array.isArray(platform.pending_sessions);
+}
+
+function platformSessionLabel(ref) {
+  return `测评-${ref.slice(0, 8)}`;
+}
+
+function paintPlatformStatus() {
+  const platform = platformState;
+  if (!platform) return;
+  const {
+    enabled, active, blocked, connected, password_login_available: passwordLoginAvailable,
+    selected_session: selected
+  } = platform;
+  const currentBackend = platformStatusMatchesBackend(platform);
+  const pendingSessions = platformPendingSessions(platform);
+  let sessionLabel = "请先新建测试会话";
+  if (selected) {
+    const stateLabel = blocked ? "状态待确认" : selected.awaiting_first_question ? "个人空间任务已创建，待首问" : "会话就绪";
+    sessionLabel = `${platformSessionLabel(selected.ref)} · ${stateLabel}`;
+  }
+  if (active) sessionLabel = "测试会话创建中或测评运行中";
+  const current = connected ? `智能体账号 ${platform.account_name} · ${sessionLabel}` :
+    passwordLoginAvailable ? "请登录被授权的业务平台账号" : "尚未连接业务平台";
+  document.getElementById("platform-status").textContent = !currentBackend
+    ? "测评服务版本不一致，请重启服务"
+    : enabled ? current : "真实接口 · 普通 HTTP";
+
+  const newSession = document.getElementById("new-platform-session");
+  newSession.hidden = !enabled || !connected;
+  newSession.disabled = !currentBackend || platformBusy || active || !connected;
+  const openWorkbench = document.getElementById("open-workbench-session");
+  const workbenchUrl = selected?.workbench_url;
+  const workbenchSessionReady = Boolean(workbenchUrl && !selected?.awaiting_first_question);
+  openWorkbench.hidden = !workbenchSessionReady;
+  if (workbenchUrl) openWorkbench.href = workbenchUrl;
+  document.getElementById("platform-session-help").hidden = !workbenchSessionReady;
+  document.getElementById("new-run").disabled = !currentBackend || platformBusy || active || (enabled && (!connected || !selected || blocked));
+  const login = document.getElementById("platform-login");
+  login.hidden = !currentBackend || !enabled || !passwordLoginAvailable || connected;
+  document.getElementById("workbench-logout").hidden = !currentBackend || !enabled || !connected;
+  document.getElementById("workbench-login-submit").disabled = !currentBackend || platformBusy || captchaLoading || !loginChallengeId;
+  document.getElementById("workbench-captcha-refresh").disabled = !currentBackend || platformBusy || captchaLoading;
+
+  const select = document.getElementById("pending-platform-session");
+  const oldValue = select.value;
+  select.replaceChildren(...pendingSessions.map(session => new Option(
+    `${platformSessionLabel(session.ref)}${session.run_id ? ` · ${session.run_id}` : ""}`, session.ref)));
+  if (pendingSessions.some(session => session.ref === oldValue)) select.value = oldValue;
+  document.getElementById("pending-platform-sessions").hidden = !pendingSessions.length;
+  document.getElementById("confirm-idle").disabled = !currentBackend || platformBusy || active;
+}
+
+async function refreshPlatformStatus() {
+  const ref = sessionStorage.getItem(platformSessionKey);
+  const query = ref ? `?${new URLSearchParams({session_ref: ref})}` : "";
+  platformState = await api(`/api/platform/status${query}`);
+  if (ref && platformState.connected && !platformState.selected_session) {
+    sessionStorage.removeItem(platformSessionKey);
+    creationRequestId = null;
+  }
+  paintPlatformStatus();
+}
+
+async function refreshPlatformCaptcha() {
+  if (captchaLoading || !platformState?.password_login_available) return;
+  captchaLoading = true;
+  loginChallengeId = null;
+  paintPlatformStatus();
+  try {
+    const challenge = await api("/api/platform/auth/captcha");
+    loginChallengeId = challenge.challenge_id;
+    document.getElementById("workbench-captcha").src = challenge.image;
+    document.getElementById("workbench-vcode").value = "";
+  } finally {
+    captchaLoading = false;
+    paintPlatformStatus();
+  }
+}
+
+async function loginWorkbenchAccount(event) {
+  event?.preventDefault();
+  if (!loginChallengeId) {
+    await refreshPlatformCaptcha();
+    return;
+  }
+  const accountNode = document.getElementById("workbench-account");
+  const passwordNode = document.getElementById("workbench-password");
+  const codeNode = document.getElementById("workbench-vcode");
+  const errorBox = document.getElementById("platform-error");
+  errorBox.textContent = "";
+  const payload = {
+    challenge_id: loginChallengeId,
+    account: accountNode.value,
+    password: passwordNode.value,
+    verification_code: codeNode.value,
+  };
+  platformBusy = true;
+  paintPlatformStatus();
+  try {
+    await api("/api/platform/auth/login", {method: "POST", body: JSON.stringify(payload)});
+    sessionStorage.removeItem(platformSessionKey);
+    creationRequestId = null;
+    passwordNode.value = "";
+    codeNode.value = "";
+    loginChallengeId = null;
+    await refreshPlatformStatus();
+  } catch (error) {
+    errorBox.textContent = error.message;
+    loginChallengeId = null;
+    await refreshPlatformCaptcha().catch(() => {});
+    throw error;
+  } finally {
+    payload.password = "";
+    passwordNode.value = "";
+    platformBusy = false;
+    paintPlatformStatus();
+  }
+}
+
+async function logoutWorkbenchAccount() {
+  await api("/api/platform/auth/logout", {method: "POST", body: "{}"});
+  sessionStorage.removeItem(platformSessionKey);
+  creationRequestId = null;
+  await refreshPlatformStatus();
+  document.getElementById("workbench-password").value = "";
+  document.getElementById("workbench-vcode").value = "";
+}
+
+async function platformAction(action) {
+  if (platformBusy) return;
+  platformBusy = true;
+  const errorBox = document.getElementById("platform-error");
+  errorBox.textContent = "";
+  paintPlatformStatus();
+  try {
+    await action();
+  } catch (error) {
+    errorBox.textContent = error.message;
+  } finally {
+    try { await refreshPlatformStatus(); }
+    catch (error) { if (!errorBox.textContent) errorBox.textContent = error.message; }
+    platformBusy = false;
+    if (platformState?.password_login_available && !platformState.connected && !loginChallengeId) {
+      await refreshPlatformCaptcha().catch(() => {});
+    }
+    paintPlatformStatus();
+  }
+}
+
+async function createPlatformSession() {
+  if (!creationRequestId) {
+    const bytes = crypto.getRandomValues(new Uint8Array(16));
+    creationRequestId = Array.from(bytes, byte => byte.toString(16).padStart(2, "0")).join("");
+  }
+  document.getElementById("platform-status").textContent = "正在准备测试会话";
+  try {
+    const created = await api("/api/platform/sessions", {
+      method: "POST",
+      body: JSON.stringify({request_id: creationRequestId}),
+    });
+    sessionStorage.setItem(platformSessionKey, created.ref);
+    creationRequestId = null;
+  } catch (error) {
+    // Reuse the ID if the local connection dropped before returning an outcome.
+    if (error.code && error.code !== "live_run_active") creationRequestId = null;
+    throw error;
+  }
+}
+
 async function renderIndex() {
-  const platform = await api("/api/platform/status");
-  document.getElementById("platform-status").textContent = `真实接口：${platform.enabled ? "流式" : "普通 HTTP"} · Cookie：${platform.cookie_configured ? "已配置" : "未配置"} · 会话：${platform.active ? "运行中" : platform.blocked ? "会话占用或状态待确认" : "空闲"}`;
-  document.getElementById("confirm-idle").hidden = !platform.blocked || platform.active;
+  await refreshPlatformStatus();
+  if (platformState?.password_login_available && !platformState.connected && !loginChallengeId) {
+    await refreshPlatformCaptcha();
+  }
   const health = await api("/api/health");
   document.getElementById("health").innerHTML = `
     <div class="grid metrics">
@@ -344,12 +530,13 @@ async function renderIndex() {
     </div>`;
   const data = await api("/api/runs");
   const box = document.getElementById("run-list");
-  if (!data.runs.length) {
-    box.innerHTML = `<div class="empty">还没有测评批次。点击右上角「新建测评」开始。</div>`;
+  const runs = Array.isArray(data.runs) ? data.runs : [];
+  if (!runs.length) {
+    box.innerHTML = `<div class="empty">还没有测评批次。</div>`;
     return;
   }
   box.innerHTML = `<table><thead><tr><th>运行编号</th><th>状态</th><th>通过率</th><th>准确率</th><th>可评估率</th><th></th></tr></thead><tbody>${
-    data.runs.map(r => {
+    runs.map(r => {
       const s = r.summary || {};
       const h = s.headline_metrics || {};
       return `<tr class="clickable" data-id="${r.run_id}"><td>${r.run_id}</td><td>${stamp(r.status)}</td><td class="num">${pct(h.pass_rate ?? s.case_pass_rate)}</td><td class="num">${pct(h.accuracy ?? s.numeric_accuracy)}</td><td class="num">${pct(h.assessability ?? s.assessability_rate)}</td><td><a href="/runs/${r.run_id}">打开</a></td></tr>`;
@@ -359,6 +546,10 @@ async function renderIndex() {
 }
 
 function openDialog() {
+  const sessionContext = document.getElementById("run-session-context");
+  const ref = platformState?.selected_session?.ref;
+  sessionContext.textContent = ref ? `测试会话 ${platformSessionLabel(ref)}` : "";
+  sessionContext.hidden = !ref;
   document.getElementById("dialog").classList.add("show");
 }
 function closeDialog() {
@@ -450,6 +641,7 @@ async function startRun() {
   const button = document.getElementById("confirm");
   button.disabled = true;
   document.getElementById("start-error").textContent = "";
+  const sessionRef = platformState?.selected_session?.ref;
   try {
   const scope = document.getElementById("scope").value;
   const agentName = document.getElementById("agent-name").value || "water-loss-agent";
@@ -467,10 +659,12 @@ async function startRun() {
       agent_name: agentName,
     };
   }
+  if (sessionRef) body.session_ref = sessionRef;
   const created = await api("/api/runs", { method: "POST", body: JSON.stringify(body) });
   location.href = "/runs/" + created.run_id;
   } catch (err) {
     document.getElementById("start-error").textContent = err.message;
+    if (err.code?.startsWith("platform_auth_")) await refreshPlatformStatus().catch(() => {});
   } finally { button.disabled = false; }
 }
 
@@ -522,8 +716,9 @@ async function renderRun() {
     const assessability = e.assessability || {};
     const progress = (run.status === "RUNNING" || run.status === "PENDING") ? await api(`/api/runs/${runId}/progress`) : {};
     const runStatus = {RUNNING: "运行中", PENDING: "等待中", COMPLETED: "已完成", FAILED: "运行失败", INTERRUPTED: "已中断"}[run.status] || run.status;
+    const sessionName = run.platform_session?.name;
     document.getElementById("run-meta").textContent =
-      `${run.run_id} · ${runStatus} · 基准时间 ${localTime(s.anchor_time || run.anchor_time)}${s.watermark_stable === false ? " · 数据水位发生变化" : ""}`;
+      `${run.run_id} · ${runStatus}${sessionName ? ` · ${sessionName}` : ""} · 基准时间 ${localTime(s.anchor_time || run.anchor_time)}${s.watermark_stable === false ? " · 数据水位发生变化" : ""}`;
     renderRunProgress(progress, run.status);
     document.getElementById("metric-cards").innerHTML = [
       ["题目通过率", metricValue(final.pass_rate, "暂无题目"), `${final.generated_questions || 0} / ${e.total_questions || 0} 道题智能体已生成结果`],
@@ -990,16 +1185,44 @@ document.addEventListener("DOMContentLoaded", () => {
     document.getElementById("scope").value = "sequential10";
     document.getElementById("scope").onchange = applyCreateRunUi;
     applyCreateRunUi();
-    document.getElementById("confirm-idle").onclick = async () => {
-      if (!confirm("已在业务网页确认该会话没有执行中的任务？解除暂停不会取消远端任务。")) return;
-      try { await api("/api/platform/confirm-idle", {method: "POST", body: JSON.stringify({confirmed_idle: true})}); await renderIndex(); }
-      catch (err) { document.getElementById("platform-status").textContent = err.message; }
+    document.getElementById("platform-login").onsubmit = event => {
+      loginWorkbenchAccount(event).catch(() => {});
+    };
+    document.getElementById("workbench-captcha").onclick = () => {
+      refreshPlatformCaptcha().catch(error => {
+        document.getElementById("platform-error").textContent = error.message;
+      });
+    };
+    document.getElementById("workbench-captcha-refresh").onclick = () => {
+      refreshPlatformCaptcha().catch(error => {
+        document.getElementById("platform-error").textContent = error.message;
+      });
+    };
+    document.getElementById("workbench-logout").onclick = () => platformAction(logoutWorkbenchAccount);
+    document.getElementById("new-platform-session").onclick = () => platformAction(createPlatformSession);
+    document.getElementById("confirm-idle").onclick = () => {
+      const value = document.getElementById("pending-platform-session").value;
+      const session = platformState.pending_sessions.find(item => item.ref === value);
+      if (!session) return;
+      const label = platformSessionLabel(session.ref);
+      const remote = session.session_id ? `会话 ${session.session_id}` : `个人空间任务 ${session.task_id}`;
+      if (!confirm(`已在业务网页确认「${label}」（${remote}）没有执行中的任务？`)) return;
+      return platformAction(() => api("/api/platform/confirm-idle", {method: "POST",
+        body: JSON.stringify({confirmed_idle: true, session_ref: session.ref, run_id: session.run_id})}));
     };
     document.getElementById("new-run").onclick = openDialog;
     document.getElementById("cancel").onclick = closeDialog;
     document.getElementById("confirm").onclick = startRun;
     renderIndex().catch(err => {
       document.getElementById("run-list").innerHTML = `<div class="empty">无法加载：${escapeHtml(err.message)}</div>`;
+    });
+    window.addEventListener("pageshow", event => {
+      if (event.persisted) {
+        platformBusy = false;
+        renderIndex().catch(error => {
+          document.getElementById("platform-error").textContent = error.message;
+        });
+      }
     });
   }
   if (page === "run") renderRun().catch(err => {

@@ -18,3 +18,9 @@ class SessionGuard:
 
     def blocked(self):
         return self.path.exists()
+
+    def run_id(self):
+        try:
+            return json.loads(self.path.read_text(encoding="utf-8")).get("run_id")
+        except (FileNotFoundError, ValueError, AttributeError):
+            return None

@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 import threading
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
+from uuid import UUID
 from zoneinfo import ZoneInfo
 
-from fastapi import APIRouter, HTTPException, Query
-from fastapi.responses import FileResponse
+from fastapi import APIRouter, HTTPException, Query, Request
+from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel
 
 from evaluator.adhoc import (
@@ -26,12 +28,24 @@ from evaluator.llm_client import LlmEvaluator
 from evaluator.models import CaseContract, RunStatus, RunSummary
 from evaluator.orchestrator import Orchestrator
 from evaluator.paths import configure_paths, ensure_runtime, golden_dir, runs_dir
+from evaluator.platform_session import (
+    PlatformConnection,
+    PlatformSessionError,
+    session_task_name,
+    workbench_task_url,
+)
 from evaluator.repository import Repository
 from evaluator.run_context import build_run_context
-from evaluator.settings import db_password, load_settings, platform_login_session
+from evaluator.settings import db_password, load_settings
 from evaluator.sql_executor import SqlExecutor, make_pg_connector
 from evaluator.session_guard import SessionGuard
 from evaluator.verdict import case_judgment, headline_from_metrics, normalize_manual_verdict, parse_threshold
+from evaluator.workbench_auth import (
+    AUTH_COOKIE,
+    AUTH_TTL,
+    WorkbenchAuthError,
+    WorkbenchAuthorization,
+)
 
 router = APIRouter()
 _STATE: Dict[str, Any] = {}
@@ -45,6 +59,7 @@ class CreateRunBody(BaseModel):
     anchor_time: Optional[str] = None
     agent_name: Optional[str] = None
     consistency_threshold: Optional[float] = None
+    session_ref: Optional[UUID] = None
     # 临时题：在弹窗里直接粘贴的题目；命不中黄金题时套用 TMP-000 的 SQL 基准。
     adhoc_questions: Optional[List[str]] = None
 
@@ -87,6 +102,7 @@ def bootstrap(settings: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
             "contracts": contracts,
             "golden": golden,
             "orchestrators": {},
+            "workbench_auth": WorkbenchAuthorization(trust_env=bool((settings.get("platform") or {}).get("trust_env"))),
         }
     )
     return _STATE
@@ -100,6 +116,116 @@ def state() -> Dict[str, Any]:
 
 def _error(code: str, message: str, status: int = 400):
     raise HTTPException(status_code=status, detail={"code": code, "message": message})
+
+
+def _platform_error(exc: PlatformSessionError):
+    _error(exc.code, str(exc), exc.status)
+
+
+def _browser_key(request):
+    return request.cookies.get(AUTH_COOKIE) if request else None
+
+
+def _platform_config(st):
+    config = st["settings"].get("platform") or {}
+    if not config.get("enabled"):
+        _error("platform_disabled", "当前未启用业务平台流式接口")
+    return config
+
+
+def _platform_connection(st, request):
+    config = _platform_config(st)
+    identity = st["workbench_auth"].identity(_browser_key(request))
+    if not identity:
+        _error("platform_auth_required", "请先在测评首页登录业务平台账号", 401)
+    return PlatformConnection(config, identity)
+
+
+def _test_session(st, connection, ref):
+    session = st["repo"].get_platform_session(ref.hex)
+    if not session or not session["task_id"] or session["profile_id"] != connection.profile_id:
+        _error("platform_session_not_found", "测试会话不存在或尚未就绪，请新建测试会话", 404)
+    return session
+
+
+def _session_guard(st, session):
+    return SessionGuard(st["repo"].runs_dir.parent / "session_guards", f"test-session:{session['ref']}")
+
+
+def _require_json(request):
+    if (request.headers.get("content-type", "").split(";", 1)[0].lower() != "application/json"
+            or request.headers.get("sec-fetch-site") == "cross-site"):
+        _error("platform_json_required", "请从测评页发送同源 JSON 请求", 415)
+
+
+def _local_origin(request):
+    url = request.url
+    if (url.scheme not in {"http", "https"} or url.hostname not in {"127.0.0.1", "localhost", "::1"}
+            or url.username is not None):
+        _error("platform_local_only", "请从本机测评地址打开首页")
+    return f"{url.scheme}://{url.netloc}"
+
+
+@router.get("/api/platform/auth/captcha")
+def workbench_login_captcha(request: Request):
+    _local_origin(request)
+    st = state()
+    _platform_config(st)
+    try:
+        challenge_id, image = st["workbench_auth"].begin_password_login()
+    except WorkbenchAuthError as exc:
+        _error(exc.code, str(exc), exc.status)
+    return JSONResponse({"challenge_id": challenge_id, "image": image}, headers={"Cache-Control": "no-store"})
+
+
+@router.post("/api/platform/auth/login")
+async def login_workbench_account(request: Request):
+    _require_json(request)
+    origin = _local_origin(request)
+    st = state()
+    _platform_config(st)
+    try:
+        raw = await request.body()
+        if not 0 < len(raw) <= 8192:
+            raise ValueError
+        body = json.loads(raw)
+        fields = ("challenge_id", "account", "password", "verification_code")
+        if not isinstance(body, dict) or set(body) != set(fields) or not all(isinstance(body[key], str) for key in fields):
+            raise ValueError
+    except (ValueError, UnicodeError, json.JSONDecodeError):
+        _error("platform_login_invalid", "请输入有效的账号、密码和验证码", 400)
+    try:
+        key = st["workbench_auth"].password_login(
+            body["challenge_id"], body["account"], body["password"], body["verification_code"]
+        )
+    except WorkbenchAuthError as exc:
+        _error(exc.code, str(exc), exc.status)
+    previous_key = _browser_key(request)
+    if previous_key and previous_key != key:
+        st["workbench_auth"].logout(previous_key)
+    response = JSONResponse({"connected": True}, headers={"Cache-Control": "no-store"})
+    response.delete_cookie(AUTH_COOKIE, path="/api")
+    response.set_cookie(
+        AUTH_COOKIE,
+        key,
+        max_age=AUTH_TTL,
+        path="/api",
+        httponly=True,
+        samesite="lax",
+        secure=origin.startswith("https:"),
+    )
+    return response
+
+
+@router.post("/api/platform/auth/logout")
+def logout_workbench_account(request: Request):
+    _require_json(request)
+    st = state()
+    _platform_config(st)
+    st["workbench_auth"].logout(_browser_key(request))
+    response = JSONResponse({"connected": False}, headers={"Cache-Control": "no-store"})
+    response.delete_cookie(AUTH_COOKIE, path="/api")
+    return response
 
 
 @router.get("/api/health")
@@ -184,7 +310,7 @@ def list_runs() -> Dict[str, Any]:
 
 
 @router.post("/api/runs")
-def create_run(body: CreateRunBody) -> Dict[str, Any]:
+def create_run(body: CreateRunBody, request: Request = None) -> Dict[str, Any]:
     st = state()
     settings = st["settings"]
     if body.anchor_time:
@@ -208,13 +334,40 @@ def create_run(body: CreateRunBody) -> Dict[str, Any]:
     )
     ctx = ctx.model_copy(update={"consistency_threshold": threshold})
     case_ids = [c.case_id for c in adhoc] if adhoc else body.case_ids
-    client = client_from_settings(settings)
     password = db_password(settings)
     if not password or not (settings.get("database") or {}).get("user"):
         _error("database_not_configured", "实时测评需要配置数据库账号与密码，不会使用历史黄金结果代替")
+    connection = None
+    session = None
+    model_code = ""
+    if (settings.get("platform") or {}).get("enabled"):
+        if request:
+            _require_json(request)
+        browser_key = _browser_key(request)
+        connection = _platform_connection(st, request)
+        if not body.session_ref:
+            _error("platform_session_required", "请先新建测试会话")
+        session = _test_session(st, connection, body.session_ref)
+        try:
+            model_code = connection.fetch_model_code()
+        except PlatformSessionError as exc:
+            if exc.code == "platform_auth_expired":
+                st["workbench_auth"].discard(_browser_key(request))
+            _platform_error(exc)
+    elif body.session_ref is not None:
+        _error("platform_disabled", "当前未启用业务平台流式接口")
+
+    def bind_session(session_id):
+        try:
+            st["repo"].bind_platform_session(session["ref"], session_id)
+        except sqlite3.IntegrityError:
+            raise ValueError("SESSION_MISMATCH") from None
+
+    client = client_from_settings(settings, platform_session=session, identity=connection.identity if connection else None,
+                                  on_session_created=bind_session if session else None, model_code=model_code)
     if getattr(client, "sequential", False):
-        if not all((client.session_id, client.task_id, client.template_id, client.org_id, client.login_session)):
-            _error("platform_not_configured", "请在 settings.toml 的 platform.curl 粘贴完整消息请求（Copy as cURL bash）")
+        if not client.ready_to_ask():
+            _error("platform_not_configured", "请先准备测评会话")
         if not case_ids:
             case_ids = [
                 c.case_id for c in st["contracts"]
@@ -237,79 +390,181 @@ def create_run(body: CreateRunBody) -> Dict[str, Any]:
         _error("live_run_active", "已有实时测评正在运行", 409)
     try:
         # Fail before sending the first question when SQL cannot connect.
-        conn = connector()
-        conn.close()
-        if getattr(client, "sequential", False):
-            guard = SessionGuard(st["repo"].runs_dir.parent / "session_guards", client.session_id)
-            guard.acquire(ctx.run_id)
-    except FileExistsError:
-        _LIVE_LOCK.release()
-        _error("session_unconfirmed", "上次会话执行状态未确认，请在网页确认任务结束后解除暂停", 409)
-    except Exception as exc:
-        _LIVE_LOCK.release()
-        _error("database_preflight_failed", f"数据库连接预检失败：{type(exc).__name__}")
-
-    orch = Orchestrator(
-        repo=st["repo"],
-        contracts=run_contracts,
-        agent_client=client,
-        sql_executor=executor,
-        llm_evaluator=llm_evaluator,
-        concurrency=int((settings.get("agent") or {}).get("concurrency") or 3),
-        enable_watermark=bool((settings.get("watermark") or {}).get("enabled", True)),
-        timestamp_columns=(settings.get("watermark") or {}).get("timestamp_columns"),
-    )
-    with _LOCK:
-        st["orchestrators"][ctx.run_id] = orch
-    st["repo"].create_run(RunSummary(run_id=ctx.run_id, status=RunStatus.PENDING,
-                                    anchor_time=ctx.anchor_time.isoformat(), agent_name=agent_name,
-                                    consistency_threshold=threshold))
-
-    def _job():
-        completed = False
         try:
-            orch.start_run(ctx, case_ids, include_non_numeric=not body.numeric_only)
-            completed = not getattr(client, "uncertain", orch.session_blocked)
-        except Exception:
-            pass
-        finally:
-            if guard and completed:
+            connector().close()
+        except Exception as exc:
+            _error("database_preflight_failed", f"数据库连接预检失败：{type(exc).__name__}")
+        if getattr(client, "sequential", False):
+            lease = _session_guard(st, session)
+            try:
+                lease.acquire(ctx.run_id)
+            except FileExistsError:
+                _error("session_unconfirmed", "本会话上次执行状态待确认，请在网页确认任务结束后解除暂停", 409)
+            guard = lease
+            if st["workbench_auth"].identity(browser_key) != connection.identity:
+                _error("platform_auth_required", "智能体账号已变更，请在首页重新连接后发问", 401)
+            current_session = _test_session(st, connection, body.session_ref)
+            if current_session["retired"]:
+                _error("platform_session_retired", "原会话的首次发问未取得会话 ID，请新建测试会话", 409)
+            client.session_id = current_session["session_id"] or ""
+        orch = Orchestrator(
+            repo=st["repo"],
+            contracts=run_contracts,
+            agent_client=client,
+            sql_executor=executor,
+            llm_evaluator=llm_evaluator,
+            concurrency=int((settings.get("agent") or {}).get("concurrency") or 3),
+            enable_watermark=bool((settings.get("watermark") or {}).get("enabled", True)),
+            timestamp_columns=(settings.get("watermark") or {}).get("timestamp_columns"),
+        )
+        if session:
+            st["repo"].write_json(ctx.run_id, "platform_session.json", {"ref": session["ref"], "task_id": client.task_id})
+        st["repo"].create_run(RunSummary(run_id=ctx.run_id, status=RunStatus.PENDING,
+                                        anchor_time=ctx.anchor_time.isoformat(), agent_name=agent_name,
+                                        consistency_threshold=threshold))
+
+        def _job():
+            completed = False
+            try:
+                orch.start_run(ctx, case_ids, include_non_numeric=not body.numeric_only)
+                completed = not getattr(client, "uncertain", orch.session_blocked)
+            except Exception:
+                pass
+            finally:
+                try:
+                    if guard:
+                        if client.authorization_expired:
+                            st["workbench_auth"].discard(browser_key)
+                        if completed:
+                            guard.release()
+                finally:
+                    _LIVE_LOCK.release()
+                    if hasattr(client, "close"):
+                        client.close()
+
+        job = threading.Thread(target=_job, daemon=True)
+        with _LOCK:
+            st["orchestrators"][ctx.run_id] = orch
+            st.setdefault("jobs", {})[ctx.run_id] = job
+        job.start()
+    except Exception:
+        try:
+            if guard:
                 guard.release()
+        finally:
             _LIVE_LOCK.release()
             if hasattr(client, "close"):
                 client.close()
-
-    job = threading.Thread(target=_job, daemon=True)
-    st.setdefault("jobs", {})[ctx.run_id] = job
-    job.start()
+        raise
     return {"run_id": ctx.run_id, "status": "RUNNING", "anchor_time": ctx.anchor_time.isoformat()}
 
 
 @router.get("/api/platform/status")
-def platform_status():
+def platform_status(request: Request, session_ref: Optional[UUID] = None):
     st = state()
     cfg = st["settings"].get("platform") or {}
-    guard = SessionGuard(st["repo"].runs_dir.parent / "session_guards", cfg.get("session_id", ""))
-    return {"enabled": bool(cfg.get("enabled")), "session_configured": bool(cfg.get("session_id")),
-            "cookie_configured": bool(platform_login_session(st["settings"])),
-            "database_credentials_configured": bool(db_password(st["settings"])),
-            "active": _LIVE_LOCK.locked(), "blocked": guard.blocked()}
+    enabled = bool(cfg.get("enabled"))
+    password_login_available = enabled
+    identity = st["workbench_auth"].identity(_browser_key(request)) if password_login_available else None
+    selected = None
+    pending = []
+    if identity:
+        connection = PlatformConnection(cfg, identity)
+        sessions = st["repo"].list_platform_sessions(connection.profile_id)
+        target = session_ref.hex if session_ref is not None else None
+        for session in sessions:
+            guard = _session_guard(st, session)
+            blocked = guard.blocked()
+            if session["ref"] == target and not session.get("retired"):
+                selected = {
+                    "ref": target,
+                    "task_id": session["task_id"],
+                    "task_name": session.get("task_name") or "个人空间",
+                    "workbench_url": workbench_task_url(session["task_id"], session["session_id"]),
+                    "blocked": blocked,
+                    "awaiting_first_question": not session["session_id"],
+                }
+            if blocked:
+                pending.append({"ref": session["ref"], "session_id": session["session_id"],
+                                "task_id": session["task_id"], "run_id": guard.run_id()})
+    return JSONResponse({"enabled": enabled, "password_login_available": password_login_available,
+                         "connected": identity is not None,
+                         "account_name": (identity.account_name or identity.user_id) if identity else None,
+                         "selected_session": selected, "pending_sessions": pending,
+                         "database_credentials_configured": bool(db_password(st["settings"])),
+                         "active": _LIVE_LOCK.locked(), "blocked": bool(selected and selected["blocked"])},
+                        headers={"Cache-Control": "no-store"})
+
+
+class CreatePlatformSessionBody(BaseModel):
+    request_id: UUID
+
+
+@router.post("/api/platform/sessions")
+def create_platform_session(body: CreatePlatformSessionBody, request: Request):
+    _require_json(request)
+    st = state()
+    repo = st["repo"]
+    connection = _platform_connection(st, request)
+    ref = body.request_id.hex
+    if not _LIVE_LOCK.acquire(blocking=False):
+        _error("live_run_active", "已有测试会话创建或实时测评正在运行", 409)
+    try:
+        if st["workbench_auth"].identity(_browser_key(request)) != connection.identity:
+            _error("platform_auth_required", "智能体账号已变更，请在首页重新连接后再试", 401)
+        existing = repo.get_platform_session(ref)
+        if existing:
+            if existing["profile_id"] != connection.profile_id:
+                _error("platform_session_not_found", "测试会话不属于当前账号，请新建测试会话", 404)
+            if existing["retired"]:
+                _error("platform_session_retired", "原会话的首次发问未取得会话 ID，请新建测试会话", 409)
+            if existing["task_id"]:
+                return {"ref": ref, "status": "ready"}
+            _error("platform_creation_unconfirmed", "上一次个人任务创建结果待确认，请新建测试会话", 409)
+        try:
+            if not repo.reserve_platform_session(ref, connection.profile_id):
+                _error("platform_creation_duplicate", "测试会话标识已存在，请重试", 409)
+            task_id = connection.create_personal_task(ref)
+        except PlatformSessionError as exc:
+            if exc.code == "platform_auth_expired":
+                st["workbench_auth"].discard(_browser_key(request))
+            if exc.uncertain:
+                _error("platform_creation_uncertain", str(exc), 502)
+            repo.discard_platform_reservation(ref)
+            _platform_error(exc)
+        except Exception:
+            repo.discard_platform_reservation(ref)
+            raise
+        repo.finish_platform_session(ref, task_id, "个人空间")
+        return {"ref": ref, "status": "ready", "task_name": "个人空间"}
+    finally:
+        _LIVE_LOCK.release()
 
 
 class ConfirmIdleBody(BaseModel):
     confirmed_idle: bool = False
+    session_ref: UUID
+    run_id: Optional[str] = None
 
 
 @router.post("/api/platform/confirm-idle")
-def confirm_session_idle(body: ConfirmIdleBody):
+def confirm_session_idle(body: ConfirmIdleBody, request: Request):
+    _require_json(request)
     if not body.confirmed_idle:
         _error("confirmation_required", "需要人工确认网页会话任务已结束")
     if not _LIVE_LOCK.acquire(blocking=False):
         _error("live_run_active", "测评仍在运行", 409)
     try:
         st = state()
-        cfg = st["settings"].get("platform") or {}
-        SessionGuard(st["repo"].runs_dir.parent / "session_guards", cfg.get("session_id", "")).release()
+        connection = _platform_connection(st, request)
+        session = _test_session(st, connection, body.session_ref)
+        guard = _session_guard(st, session)
+        if guard.blocked():
+            if guard.run_id() != body.run_id:
+                _error("platform_session_changed", "该会话的待确认批次已变化，请刷新后重新核对", 409)
+            if not session["session_id"]:
+                st["repo"].retire_platform_session(session["ref"])
+            guard.release()
     finally:
         _LIVE_LOCK.release()
     return {"ok": True}
@@ -321,6 +576,12 @@ def get_run(run_id: str) -> Dict[str, Any]:
     run = st["repo"].get_run(run_id)
     if not run:
         _error("not_found", "run not found", 404)
+    binding = st["repo"].run_dir(run_id) / "platform_session.json"
+    if binding.is_file():
+        session_binding = json.loads(binding.read_text(encoding="utf-8"))
+        session = st["repo"].get_platform_session(session_binding["ref"])
+        run["platform_session"] = {**session_binding, "name": session_task_name(session_binding["ref"]),
+                                   "session_id": session["session_id"] if session else None}
     from evaluator.evaluation_metrics import run_evaluation_metrics
     metrics = run_evaluation_metrics(st["repo"], run_id, list(_contracts_by_id(st).values()))
     run["evaluation_metrics"] = metrics

@@ -154,29 +154,24 @@ class AgentClient:
         )
 
 
-def client_from_settings(settings: Dict[str, Any]) -> AgentClient:
+def client_from_settings(settings: Dict[str, Any], *, platform_session=None, identity=None,
+                         on_session_created=None, model_code="") -> AgentClient:
     from evaluator.settings import agent_token
 
     agent = settings.get("agent") or {}
     platform = settings.get("platform") or {}
     if platform.get("enabled"):
         from evaluator.stream_client import StreamAgentClient
-        from evaluator.settings import platform_login_session
-        return StreamAgentClient(
-            session_id=platform.get("session_id", ""), task_id=platform.get("task_id", ""),
-            template_id=platform.get("template_id", ""), org_id=platform.get("org_id", ""),
-            login_session=platform_login_session(settings),
-            task_name=platform.get("task_name", "leakage-skill"),
-            url=platform.get("url") or "",
-            origin=platform.get("origin") or "",
-            referer=platform.get("referer") or "",
-            payload=platform.get("payload") or {},
-            read_timeout=float(platform.get("read_timeout_seconds", 60)),
-            total_timeout=float(platform.get("total_timeout_seconds", 300)),
-            headers_timeout=float(platform.get("headers_timeout_seconds", 60)),
-            retries=int(platform.get("retries") or 0),
-            retry_backoff_seconds=float(platform.get("retry_backoff_seconds") or 5),
-            trust_env=bool(platform.get("trust_env", False)),
+        from evaluator.platform_session import STREAM_URL, session_task_name
+        from evaluator.workbench_auth import WORKBENCH_ORIGIN, WORKBENCH_REFERER, WORKBENCH_TEMPLATE
+
+        return StreamAgentClient.from_options(
+            platform,
+            session_id=platform_session["session_id"] or "", task_id=platform_session["task_id"],
+            template_id=WORKBENCH_TEMPLATE, org_id=identity.org_id, login_session=identity.credential,
+            task_name=session_task_name(platform_session["ref"]),
+            url=STREAM_URL, origin=WORKBENCH_ORIGIN, referer=WORKBENCH_REFERER,
+            on_session_created=on_session_created, model_code=model_code,
         )
     headers = {}
     token = agent_token(settings)

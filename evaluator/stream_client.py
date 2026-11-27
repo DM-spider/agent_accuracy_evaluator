@@ -4,17 +4,17 @@ from __future__ import annotations
 import json
 import codecs
 import re
-import threading
 import time
 from collections import Counter
 from datetime import datetime, timezone
+from itertools import islice
 from typing import Iterable
 from urllib.parse import urlsplit
 
 import httpx
 
-from evaluator.curl_config import STREAM_URL
 from evaluator.models import AgentAnswer, CaseContract, RunContext
+from evaluator.platform_session import STREAM_URL, authorization_status, platform_headers, valid_platform_id
 from evaluator.process_trace import TERMINAL_KINDS, TraceRecorder
 
 TIME_KEYS = {"period", "businessyearmonth", "yearmonth", "ym", "start_date", "end_date", "date_start", "date_end"}
@@ -74,6 +74,26 @@ def public_remote_error(payload: dict, response: dict, credential: str) -> dict:
     return out
 
 
+def public_platform_error(payload: dict, credential: str) -> dict:
+    """Keep public business codes/messages from a non-stream response."""
+    if not isinstance(payload, dict):
+        return {}
+    out = {}
+    for key in ("respCode", "code", "respMsg", "message", "msg"):
+        value = payload.get(key)
+        if not isinstance(value, (str, int)):
+            continue
+        text = str(value).replace(credential, "[REDACTED]") if credential else str(value)
+        text = re.sub(r"(?i)Bearer\s+\S+", "Bearer [REDACTED]", text)
+        text = re.sub(r"(?i)(password|token|api[_-]?key|cookie|session_id)\s*[:=]\s*[^\s,;]+",
+                      r"\1=[REDACTED]", text)
+        out[key] = text[:1000]
+    if isinstance(payload.get("success"), bool):
+        out["success"] = payload["success"]
+    out.update(public_remote_error(payload, {}, credential))
+    return out
+
+
 def safe_time_hints(item: dict) -> list:
     """Extract validated dates from tool arguments without retaining the payload."""
     if not isinstance(item, dict) or item.get("type") != "function_call":
@@ -105,18 +125,33 @@ def safe_time_hints(item: dict) -> list:
 class StreamAgentClient:
     sequential = True
 
+    @classmethod
+    def from_options(cls, options, **request):
+        return cls(
+            **request,
+            read_timeout=float(options.get("read_timeout_seconds", 60)),
+            total_timeout=float(options.get("total_timeout_seconds", 300)),
+            headers_timeout=float(options.get("headers_timeout_seconds", 60)),
+            retries=int(options.get("retries") or 0),
+            retry_backoff_seconds=float(options.get("retry_backoff_seconds") or 5),
+            trust_env=bool(options.get("trust_env", False)),
+        )
+
     def __init__(self, *, session_id: str, task_id: str, template_id: str, org_id: str,
                  login_session: str, task_name: str = "leakage-skill", url: str = STREAM_URL,
                  origin: str = "", referer: str = "", payload: dict | None = None,
+                 model_code: str = "",
                  read_timeout: float = 60, total_timeout: float = 300, headers_timeout: float = 60,
                  retries: int = 0,
-                 retry_backoff_seconds: float = 5.0, trust_env: bool = False, transport=None):
+                 retry_backoff_seconds: float = 5.0, trust_env: bool = False, transport=None,
+                 on_session_created=None):
         self.url = url or STREAM_URL
         # 同源头随地址走：平台换域名时这里自动跟随，避免 Origin/Referer 与目标站点不一致被拒。
         site = site_origin(self.url)
         self.origin = origin or site
         self.referer = referer or (site + "/" if site else "")
         self.payload = dict(payload or {})
+        self.model_code = str(model_code or "").strip()
         self.session_id = session_id
         self.task_id = task_id
         self.template_id = template_id
@@ -134,6 +169,12 @@ class StreamAgentClient:
         self.trust_env = trust_env
         self.halted = False
         self.uncertain = False
+        self.authorization_expired = False
+        self.on_session_created = on_session_created
+
+    def ready_to_ask(self):
+        return bool((self.session_id or self.on_session_created)
+                    and all((self.task_id, self.template_id, self.org_id, self.login_session)))
 
     def close(self):
         pass
@@ -145,7 +186,7 @@ class StreamAgentClient:
             answer.error = "SESSION_BLOCKED: previous turn did not complete"
             answer.completion_status = "not_sent"
             return answer
-        if not all((self.session_id, self.task_id, self.template_id, self.org_id, self.login_session)):
+        if not self.ready_to_ask():
             answer.error = "PLATFORM_NOT_CONFIGURED"
             answer.completion_status = "not_sent"
             return answer
@@ -168,7 +209,8 @@ class StreamAgentClient:
 
     def _retryable(self, answer: AgentAnswer) -> bool:
         """平台已明确结束这一轮且没有产出时才重发；断流和鉴权失败都不重发。"""
-        return answer.completion_status == "failed" and str(answer.error or "").startswith("REMOTE_RESPONSE.")
+        return (bool(answer.request_body.get("sessionId")) and answer.completion_status == "failed"
+                and str(answer.error or "").startswith("REMOTE_RESPONSE."))
 
     def _ask_once(self, case: CaseContract, run_context: RunContext) -> AgentAnswer:
         answer = AgentAnswer(case_id=case.case_id, question=case.question, http_url=self.url,
@@ -176,10 +218,11 @@ class StreamAgentClient:
         body = dict(self.payload)
         body.update(sessionId=self.session_id, taskId=self.task_id, templateId=self.template_id,
                     taskName=self.task_name, message=case.question)
+        if self.model_code:
+            body["modelCode"] = self.model_code
         answer.request_body = body
-        headers = {"accept": "text/event-stream", "Cookie": f"SESSION_ID={self.login_session}",
-                   "x-session-id": self.login_session, "x-org-id": self.org_id,
-                   "origin": self.origin, "referer": self.referer}
+        headers = platform_headers(self.login_session, self.org_id, self.origin, self.referer)
+        headers["accept"] = "text/event-stream"
         started = time.perf_counter()
         elapsed = lambda: round((time.perf_counter() - started) * 1000, 2)
         timings = dict(started_at=datetime.now(timezone.utc).isoformat(), headers_ms=None,
@@ -191,34 +234,29 @@ class StreamAgentClient:
         response_id = None
         total_bytes = 0
         remote_error = {}
-        header_timer = None
-        headers_timeout_hit = False
-        client = None
         try:
-            timeout = httpx.Timeout(self.read_timeout, connect=15)
-            client = httpx.Client(timeout=timeout, transport=self.transport, follow_redirects=False, trust_env=self.trust_env)
-
-            def _abort_without_headers():
-                nonlocal headers_timeout_hit
-                if timings["headers_ms"] is not None:
-                    return
-                headers_timeout_hit = True
-                try:
-                    client.close()
-                except Exception:
-                    pass
-
-            header_timer = threading.Timer(self.headers_timeout, _abort_without_headers)
-            header_timer.daemon = True
-            header_timer.start()
-            with client:
-                with client.stream("POST", self.url, json=body, headers=headers) as response:
+            timeouts = httpx.Timeout(self.read_timeout, read=self.headers_timeout, connect=15).as_dict()
+            with httpx.Client(transport=self.transport, follow_redirects=False, trust_env=self.trust_env) as client:
+                with client.stream("POST", self.url, json=body, headers=headers, extensions={"timeout": timeouts}) as response:
                     timings["headers_ms"] = elapsed()
-                    if header_timer is not None:
-                        header_timer.cancel()
+                    # HTTPX reads the body lazily using the same request timeout extension.
+                    timeouts["read"] = self.read_timeout
                     answer.http_status = response.status_code
+                    content_type = response.headers.get("content-type", "").lower()
+                    auth_payload = None
+                    if "application/json" in content_type and response.is_success:
+                        try:
+                            auth_payload = json.loads(b"".join(islice(response.iter_bytes(chunk_size=8192), 4)))
+                        except ValueError:
+                            pass
+                    if observed := authorization_status(response.status_code, auth_payload):
+                        self.authorization_expired = observed == "expired"
+                        answer.error = "PLATFORM_AUTH_EXPIRED" if self.authorization_expired else "PLATFORM_AUTH_DENIED"
+                        answer.completion_status = "not_sent"
+                        return answer
                     response.raise_for_status()
-                    if "text/event-stream" not in response.headers.get("content-type", "").lower():
+                    if "text/event-stream" not in content_type:
+                        remote_error = public_platform_error(auth_payload, self.login_session)
                         raise ValueError("NOT_SSE_RESPONSE")
 
                     def bounded_lines():
@@ -256,8 +294,14 @@ class StreamAgentClient:
                         elif kind in TERMINAL_KINDS:
                             recorder.add(kind, elapsed(), {"type": kind})
                         incoming_session = payload.get("session_id") or payload.get("sessionId")
-                        if incoming_session and incoming_session != self.session_id:
-                            raise ValueError("SESSION_MISMATCH")
+                        if incoming_session:
+                            if not self.session_id and self.on_session_created:
+                                if not valid_platform_id(incoming_session, self.login_session):
+                                    raise ValueError("INVALID_SESSION_ID")
+                                self.on_session_created(incoming_session)
+                                self.session_id = incoming_session
+                            elif incoming_session != self.session_id:
+                                raise ValueError("SESSION_MISMATCH")
                         obj = payload.get("response") or {}
                         if not isinstance(obj, dict):
                             raise ValueError("INVALID_RESPONSE_OBJECT")
@@ -281,6 +325,8 @@ class StreamAgentClient:
                         elif kind in {"response.completed", "response.done"}:
                             if obj.get("status") != "completed":
                                 raise ValueError("UNCONFIRMED_TERMINAL_STATUS")
+                            if not self.session_id:
+                                raise ValueError("SESSION_ID_MISSING")
                             final_text = output_text(obj)
                             last_index = max((k[0] for k in text_parts), default=0)
                             answer.text = final_text or "\n".join(text_parts[k] for k in sorted(text_parts) if k[0] == last_index)
@@ -292,13 +338,12 @@ class StreamAgentClient:
                         elif kind in {"response.failed", "response.incomplete", "response.cancelled", "error"}:
                             remote_error = public_remote_error(payload, obj, self.login_session)
                             answer.error = f"REMOTE_{kind.upper()}"
-                            answer.completion_status = "failed" if kind != "error" else "unknown"
+                            answer.completion_status = "failed" if self.session_id and kind != "error" else "unknown"
                             break
                     else:
                         answer.error = "STREAM_EOF_WITHOUT_COMPLETION"
         except Exception as exc:
-            if headers_timeout_hit:
-                # 平台连响应头都没回：任务大概率没创建，不要把读超时等满。
+            if timings["headers_ms"] is None and isinstance(exc, httpx.ReadTimeout):
                 answer.error = "STREAM_ERROR:NoResponseHeaders"
                 answer.completion_status = "unknown"
                 timings["headers_timeout_hit"] = True
@@ -310,8 +355,6 @@ class StreamAgentClient:
                 if isinstance(exc, ValueError) and str(exc).isupper():
                     answer.error += ":" + str(exc)
         finally:
-            if header_timer is not None:
-                header_timer.cancel()
             if not answer.text:
                 answer.text = "\n".join(text_parts[k] for k in sorted(text_parts))
             answer.latency_ms = int(elapsed())
@@ -325,6 +368,8 @@ class StreamAgentClient:
                                     # 过程明细由 repository 单独落 process.json，不进 agent_answer.json
                                     "process": recorder.items(),
                                     "process_truncated": recorder.truncated}
+            if self.on_session_created and self.session_id:
+                answer.response_body["session_id"] = self.session_id
             if remote_error:
                 answer.response_body["remote_error"] = remote_error
             # Defense in depth if a response echoes the login cookie.

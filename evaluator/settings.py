@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""配置加载。生产配置与凭证只从 settings.toml 读取，不接受环境变量覆盖。"""
+"""Load deployment and evaluator settings from local TOML."""
 from __future__ import annotations
 
 from pathlib import Path
@@ -45,17 +45,9 @@ def load_settings(path: Path | None = None) -> Dict[str, Any]:
         if candidate.exists():
             settings = _deep_merge(settings, tomllib.loads(candidate.read_text(encoding="utf-8")))
             break
-    platform = settings.get("platform") or {}
-    unsupported = {"session_id", "task_id", "template_id", "org_id", "task_name", "login_session_env", "_login_session",
-                   "url", "origin", "referer", "payload"}
-    if unsupported.intersection(platform):
-        raise ValueError("请移除 platform 下的会话、凭证和地址字段，仅在 platform.curl 中粘贴完整 Bash cURL")
-    curl = platform.pop("curl", "")
-    if not isinstance(curl, str):
-        raise ValueError("platform.curl 必须是三单引号包裹的多行文本")
-    if curl.strip():
-        from evaluator.curl_config import parse_platform_curl
-        platform.update(parse_platform_curl(curl))
+    options = {"enabled", "read_timeout_seconds", "headers_timeout_seconds", "total_timeout_seconds",
+               "retries", "retry_backoff_seconds", "trust_env"}
+    settings["platform"] = {key: value for key, value in (settings.get("platform") or {}).items() if key in options}
     return settings
 
 
@@ -75,8 +67,3 @@ def evaluator_llm_settings(settings: Dict[str, Any]) -> Dict[str, Any]:
 def evaluator_llm_api_key(settings: Dict[str, Any]) -> str:
     """评估 LLM 密钥只读取 settings.evaluator_llm.api_key。"""
     return evaluator_llm_settings(settings).get("api_key", "")
-
-
-def platform_login_session(settings: Dict[str, Any]) -> str:
-    config = settings.get("platform") or {}
-    return config.get("_login_session", "")

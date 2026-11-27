@@ -172,6 +172,8 @@ th.num, td.num { text-align: right; white-space: nowrap; font-variant-numeric: t
 .case-facts { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px 18px; margin: 14px 0; }
 .case-facts dt { font-size: 12px; color: var(--muted); }
 .case-facts dd { margin: 2px 0 0; font-size: 13px; }
+#process-overview, .case-process { scroll-margin-top: 64px; }
+.case-process th, .case-process td { white-space: nowrap; }
 .unit-note { font-size: 12px; color: var(--muted); }
 .issue-cell { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .issue-severity { color: var(--muted); font-size: 12px; white-space: nowrap; }
@@ -271,6 +273,8 @@ pre {
   .case, .case > summary { break-inside: avoid; }
   .case { border: 0; border-top: 1px solid var(--line); border-radius: 0; }
   .case-body { padding: 0; }
+  .case-process h3, .case-process h4 { break-after: avoid; }
+  .case-process th, .case-process td { white-space: normal; }
   .case > summary::after { content: ""; }
   .scroll { overflow: visible; border: 0; }
   .compare-grid .pane-body { height: auto; max-height: none; overflow: visible; border: 0; padding: 0; }

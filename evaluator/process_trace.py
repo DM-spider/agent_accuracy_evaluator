@@ -66,11 +66,16 @@ class TraceRecorder:
         if len(self._items) >= MAX_ITEMS:
             self.truncated = True
             return
+        safe_payload = self._sanitize(payload or {})
+        if (kind == "function_call" and isinstance(safe_payload, dict)
+                and "arguments" in safe_payload
+                and not isinstance(_loads(safe_payload["arguments"]), dict)):
+            safe_payload["arguments"] = "[INVALID_ARGUMENTS]"
         self._items.append({
             "seq": len(self._items) + 1,
             "t_ms": round(float(elapsed_ms or 0), 1),
             "kind": str(kind or "item"),
-            "payload": self._sanitize(payload or {}),
+            "payload": safe_payload,
         })
 
     def _sanitize(self, value: Any, depth: int = 0) -> Any:

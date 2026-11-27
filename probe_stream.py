@@ -9,53 +9,22 @@ from pathlib import Path
 
 import httpx
 
-from evaluator.curl_config import STREAM_URL
-
-
-def _platform_default(name: str) -> str:
-    value = _platform_raw(name)
-    return "leakage-skill" if (name == "task_name" and not value) else str(value or "")
-
-
-def _platform_raw(name: str):
-    from evaluator.settings import load_settings, platform_login_session
-
-    settings = load_settings()
-    platform = settings.get("platform") or {}
-    if name == "login_session":
-        return platform_login_session(settings)
-    return platform.get(name)
+from evaluator.diagnostic_request import diagnostic_headers, read_diagnostic_request
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--org-id", default=_platform_default("org_id"))
-    parser.add_argument("--session-id", default=_platform_default("session_id"))
-    parser.add_argument("--task-id", default=_platform_default("task_id"))
-    parser.add_argument("--template-id", default=_platform_default("template_id"))
-    parser.add_argument("--task-name", default=_platform_default("task_name"))
+    parser.add_argument("--request-file", type=Path, required=True, help="Private Bash cURL protocol fixture")
     parser.add_argument("--message", required=True)
     args = parser.parse_args()
-    credential = _platform_default("login_session")
-    if not credential:
-        parser.error("请在 config/settings.toml 的 platform.curl 中配置登录会话")
-    url = _platform_default("url") or STREAM_URL
-    body = dict(_platform_raw("payload") or {})
-    body.update({
-        "sessionId": args.session_id,
-        "taskId": args.task_id,
-        "message": args.message,
-        "taskName": args.task_name,
-        "templateId": args.template_id,
-    })
-    headers = {
-        "accept": "*/*",
-        "x-org-id": args.org_id,
-        "x-session-id": credential,
-        "Cookie": "SESSION_ID=" + credential,
-        "origin": _platform_default("origin"),
-        "referer": _platform_default("referer"),
-    }
+    try:
+        request = read_diagnostic_request(args.request_file)
+    except ValueError as exc:
+        parser.error(str(exc))
+    credential = request["credential"]
+    url = request["url"]
+    body = {**request["payload"], "message": args.message}
+    headers = diagnostic_headers(request, accept="text/event-stream")
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
     output_dir = Path(__file__).resolve().parent / "runtime" / "protocol_probes" / stamp
     output_dir.mkdir(parents=True)

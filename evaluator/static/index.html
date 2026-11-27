@@ -4,26 +4,63 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>数值准确性测评</title>
-  <link rel="stylesheet" href="/static/styles.css?v=20261111a">
+  <link rel="stylesheet" href="/static/styles.css?v=20261127d">
 </head>
 <body>
   <header class="topbar">
     <div class="brand">漏损问数核验台 <small>Numeric Audit Bench</small></div>
     <nav class="nav">
-      <button class="btn" id="new-run">新建测评</button>
+      <button class="btn" id="new-run" disabled>新建测评</button>
     </nav>
   </header>
   <main class="page" data-page="index">
     <h1>历史测评批次</h1>
     <p class="muted">由评估 LLM 按题目契约与 SQL 基准给出总体结论：合格 / 部分作答 / 不合格 / 无法评估；人工平反优先。可在题目详情中查看七维诊断与差异清单。</p>
     <div id="health" class="card" style="margin:16px 0"></div>
-    <div id="platform-status" role="status"></div>
-    <button class="btn ghost" id="confirm-idle" hidden>确认网页任务已结束，解除暂停</button>
+    <div class="platform-controls">
+      <form class="platform-login" id="platform-login" autocomplete="off" hidden>
+        <div class="platform-login-head">
+          <strong>登录业务平台账号</strong>
+          <span>账号仅供本次测评连接使用，密码不写入测评数据</span>
+        </div>
+        <label>
+          账号
+          <input id="workbench-account" name="username" autocomplete="off" required>
+        </label>
+        <label>
+          密码
+          <input id="workbench-password" name="password" type="password" autocomplete="off" required>
+        </label>
+        <label>
+          验证码
+          <span class="captcha-field">
+            <input id="workbench-vcode" name="verification_code" inputmode="numeric" maxlength="12" autocomplete="off" required>
+            <img id="workbench-captcha" alt="" aria-hidden="true" title="点击刷新验证码">
+          </span>
+        </label>
+        <button class="btn" id="workbench-login-submit" type="submit">登录并连接</button>
+        <button class="btn ghost" id="workbench-captcha-refresh" type="button">刷新验证码</button>
+      </form>
+      <div class="nav">
+        <span id="platform-status" role="status" aria-atomic="true">正在检查真实接口</span>
+        <button class="btn ghost" id="new-platform-session" type="button" hidden>新建测试会话</button>
+        <a class="btn ghost" id="open-workbench-session" target="_blank" rel="noopener" hidden>在工作台打开（需同账号）</a>
+        <button class="btn ghost" id="workbench-logout" type="button" hidden>切换账号</button>
+      </div>
+      <p class="platform-note" id="platform-session-help" hidden>测试会话统一创建在业务工作台的个人空间（任务区）。首题发出后生成具体会话。浏览器里的工作台账号需与这里一致；工作台任务列表需要手动刷新后查看。自动测评进行中请保持该会话页面关闭，否则会抢占同一会话的消息流。</p>
+      <div class="nav" id="pending-platform-sessions" hidden>
+        <label for="pending-platform-session">待确认会话</label>
+        <select id="pending-platform-session"></select>
+        <button class="btn ghost" id="confirm-idle" type="button">解除暂停</button>
+      </div>
+      <p id="platform-error" role="alert"></p>
+    </div>
     <div id="run-list"></div>
   </main>
   <div class="dialog-backdrop" id="dialog">
     <div class="dialog">
       <h2>新建测评</h2>
+      <p class="muted" id="run-session-context" hidden></p>
       <div id="scope-fields">
         <label>题目范围</label>
         <select id="scope">
@@ -56,6 +93,6 @@
       </div>
     </div>
   </div>
-  <script src="/static/app.js?v=20261111a"></script>
+  <script src="/static/app.js?v=20261127i"></script>
 </body>
 </html>

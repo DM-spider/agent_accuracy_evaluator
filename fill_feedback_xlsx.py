@@ -2,14 +2,13 @@
 """把「问数确认表」里的问题逐条问给当前配置的业务平台智能体，并把回答回填到指定列。
 
 用法：
-    python fill_feedback_xlsx.py                          # 默认 D 列：提问 → 校准 → 写回
-    python fill_feedback_xlsx.py --column E               # 写入 E 列（回答存 temp/answers_E）
-    python fill_feedback_xlsx.py ask --column E --rows 11,23
-    python fill_feedback_xlsx.py sync --column E          # 只按平台会话历史校准已落盘回答
+    python fill_feedback_xlsx.py --request-file temp/请求.txt   # 默认 D 列：提问、校准、写回
+    python fill_feedback_xlsx.py ask --request-file temp/请求.txt --column E --rows 11,23
+    python fill_feedback_xlsx.py sync --request-file temp/请求.txt --column E
     python fill_feedback_xlsx.py write --column E         # 只把回答写进 Excel
 
 约定：
-- 复用 evaluator.agent_client.client_from_settings，和页面测评走完全同一套 platform.curl 会话配置；
+- 联网阶段使用本次操作指定的私有请求文件；
 - 一题一问、顺序执行；每次提问前先查平台会话是否空闲。平台会把同一会话的新消息排队，
   上一轮没跑完时新连接收到的可能是上一轮的回答，不先等空闲就会「这题填了上一题答案」；
 - 提问后按平台 session/history 逐轮校准：以「这条消息 → 这轮最后一段回答」为准重写回答文件，
@@ -33,12 +32,13 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-import httpx
 from openpyxl import load_workbook
 from openpyxl.utils import column_index_from_string, get_column_letter
 from openpyxl.worksheet.worksheet import Worksheet
 
-from evaluator.agent_client import client_from_settings
+from evaluator.diagnostic_request import (
+    diagnostic_stream_client, fetch_history, read_diagnostic_request, wait_until_idle,
+)
 from evaluator.models import CaseContract
 from evaluator.paths import TOOL_ROOT
 from evaluator.run_context import build_run_context
@@ -50,7 +50,6 @@ QUESTION_COLUMN = 2  # B 列：问题
 XLSX_PATH = TOOL_ROOT / "temp" / "漏损-反馈及指标说明表.xlsx"
 ANSWER_ROOT = TOOL_ROOT / "temp"
 BACKUP_DIR = TOOL_ROOT / "temp" / "backups"
-PLATFORM_BASE = "https://assistant.sz-water.com.cn"
 
 # (行号, 题干)。题干用于校验模板没被改动，避免行号漂移后把回答写到别的问题上。
 TARGETS: List[Tuple[int, str]] = [
@@ -133,72 +132,6 @@ def check_questions(xlsx: Path) -> None:
 # --------------------------------------------------------------------------- 平台接口
 
 
-def _platform_headers(platform: Dict[str, Any]) -> Dict[str, str]:
-    return {
-        "accept": "application/json",
-        "Cookie": f"SESSION_ID={platform.get('_login_session')}",
-        "x-session-id": platform.get("_login_session") or "",
-        "x-org-id": platform.get("org_id") or "",
-        "origin": platform.get("origin") or "",
-        "referer": platform.get("referer") or "",
-        "content-type": "application/json",
-    }
-
-
-def _client(platform: Dict[str, Any]) -> httpx.Client:
-    return httpx.Client(timeout=60, trust_env=bool(platform.get("trust_env", False)))
-
-
-def wait_until_idle(platform: Dict[str, Any], timeout_seconds: float, interval: float = 15.0) -> bool:
-    """平台会话空闲才提问。
-
-    平台会把同一会话的新消息排队；上一轮没跑完时，新连接收到的可能是上一轮的回答。
-    不先等空闲，就会出现「这题填了上一题答案」的错位。
-    """
-    body = {"sessionId": platform.get("session_id"), "taskId": platform.get("task_id")}
-    headers = _platform_headers(platform)
-    deadline = time.time() + max(0.0, timeout_seconds)
-    with _client(platform) as client:
-        while True:
-            try:
-                status = client.post(PLATFORM_BASE + "/cc-control/api/user/mid-platform/session/status", json=body, headers=headers).json()
-                pending = client.post(
-                    PLATFORM_BASE + "/cc-control/api/user/mid-platform/task/pending-sessions", json=body, headers=headers
-                ).json()
-                state = str((status.get("data") or {}).get("sessionStatus") or "")
-                queued = len((pending.get("data") or {}).get("list") or [])
-            except Exception as exc:
-                print(f"  会话状态查询失败（{type(exc).__name__}），按空闲继续", flush=True)
-                return True
-            if state != "运行中" and queued == 0:
-                return True
-            if time.time() > deadline:
-                return False
-            print(f"  平台仍在执行上一轮（状态 {state or '未知'}，排队 {queued} 条），等待空闲…", flush=True)
-            time.sleep(interval)
-
-
-def _fetch_history(platform: Dict[str, Any]) -> List[dict]:
-    body = {"sessionId": platform.get("session_id"), "taskId": platform.get("task_id")}
-    headers = _platform_headers(platform)
-    records: List[dict] = []
-    offset = 0
-    with _client(platform) as client:
-        while True:
-            payload = client.post(
-                PLATFORM_BASE + "/cc-control/api/user/mid-platform/session/history",
-                json={**body, "limit": 120, "offset": offset},
-                headers=headers,
-            ).json()
-            data = payload.get("data") or {}
-            chunk = data.get("data") or []
-            records.extend(chunk)
-            if str(data.get("hasMore")).lower() != "true" or not chunk:
-                break
-            offset = int(data.get("nextOffset") or offset + len(chunk))
-    return records
-
-
 def _turns(records: List[dict]) -> List[dict]:
     """把会话历史拆成「用户消息 → 该轮最后一段助手正文」。"""
     turns: List[dict] = []
@@ -237,7 +170,7 @@ def _score(answer: str) -> float:
 def sync_answers(platform: Dict[str, Any], answer_dir: Path, rows: Sequence[int]) -> int:
     """按平台会话历史校准回答：以「消息 → 该轮最终回答」为准，覆盖 SSE 抓到的文本。"""
     wait_until_idle(platform, 180)
-    turns = _turns(_fetch_history(platform))
+    turns = _turns(fetch_history(platform))
     print(f"会话历史共 {len(turns)} 轮，开始按题对齐…")
     missing: List[int] = []
     for row, question in TARGETS:
@@ -274,13 +207,9 @@ def sync_answers(platform: Dict[str, Any], answer_dir: Path, rows: Sequence[int]
 # --------------------------------------------------------------------------- 提问
 
 
-def run_ask(answer_dir: Path, rows: Sequence[int], force: bool, delay: float, wait_timeout: float, column: str) -> int:
-    settings = load_settings()
-    platform = settings.get("platform") or {}
-    if not platform.get("enabled") or not platform.get("url"):
-        raise SystemExit("platform 未启用或 platform.curl 未配置，无法提问。")
+def run_ask(platform: Dict[str, Any], answer_dir: Path, rows: Sequence[int], force: bool, delay: float, wait_timeout: float, column: str) -> int:
     print(f"平台会话 {platform.get('session_id')} / 任务 {platform.get('task_id')}")
-    client = client_from_settings(settings)
+    client = diagnostic_stream_client(platform)
     ctx = build_run_context(datetime.now())
 
     wanted = [(row, text) for row, text in TARGETS if row in set(rows)]
@@ -473,6 +402,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     _utf8_stdout()
     parser = argparse.ArgumentParser(description="向当前配置的平台智能体提问，并回填「问数确认表」指定列")
     parser.add_argument("phase", nargs="?", default="all", choices=["ask", "sync", "write", "all"], help="ask=只提问，sync=按会话历史校准，write=只写回，all=提问+校准+写回")
+    parser.add_argument("--request-file", type=Path, help="联网阶段所用的私有请求文件")
     parser.add_argument("--column", default=DEFAULT_COLUMN, help="写入列，默认 D，如 E")
     parser.add_argument("--xlsx", default=str(XLSX_PATH), help="目标工作簿路径")
     parser.add_argument("--answers", default="", help="回答落盘目录，默认按列推导")
@@ -495,12 +425,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if unknown:
         raise SystemExit(f"不在清单中的行号：{unknown}")
 
-    settings = load_settings()
-    platform = settings.get("platform") or {}
+    if args.phase != "write":
+        if args.request_file is None:
+            parser.error("联网阶段需要 --request-file")
+        try:
+            platform = {**load_settings()["platform"], **read_diagnostic_request(args.request_file)}
+        except ValueError as exc:
+            parser.error(str(exc))
 
     ask_failed = False
     if args.phase in {"ask", "all"}:
-        code = run_ask(answer_dir, rows, args.force, args.delay, args.wait_timeout, column)
+        code = run_ask(platform, answer_dir, rows, args.force, args.delay, args.wait_timeout, column)
         if code != 0:
             ask_failed = True
             print("提问中断，先按平台会话历史校准已完成的回答…")

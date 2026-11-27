@@ -78,6 +78,13 @@ def test_fragmented_unicode_queue_tools_and_completion(contract, ctx):
     assert "secret-cookie" not in answer.model_dump_json()
 
 
+def test_native_model_code_is_forwarded_on_the_first_question(contract, ctx):
+    calls = []
+    client = client_for(done("产销差率为 5%"), calls=calls, model_code="DeepSeek-V4-Flash-INT8")
+    assert client.ask(contract, ctx).completion_status == "completed"
+    assert calls[0]["modelCode"] == "DeepSeek-V4-Flash-INT8"
+
+
 @pytest.mark.parametrize("ending,fail", [("", False), ("data: [DONE]\n\n", False), ("", True), ("data: {bad}\n\n", False)])
 def test_no_false_completion_or_retry(contract, ctx, ending, fail):
     calls = []
@@ -143,8 +150,31 @@ def test_auth_failure_is_not_retried(contract, ctx):
                                login_session="secret-cookie", retries=2, retry_backoff_seconds=0,
                                transport=httpx.MockTransport(handle))
     answer = client.ask(contract, ctx)
-    assert answer.error.startswith("STREAM_ERROR:ValueError:NOT_SSE_RESPONSE")
+    assert answer.error == "PLATFORM_AUTH_EXPIRED"
+    assert answer.completion_status == "not_sent" and client.authorization_expired
     assert answer.retries == 0 and len(calls) == 1
+
+
+def test_non_stream_business_error_keeps_public_diagnostic(contract, ctx):
+    def handle(request):
+        return httpx.Response(
+            200,
+            headers={"content-type": "application/json"},
+            json={
+                "respCode": "E999",
+                "respMsg": "task is not ready password=secret-cookie",
+            },
+        )
+
+    client = StreamAgentClient(session_id="", task_id="t", template_id="tpl", org_id="org",
+                               login_session="secret-cookie", transport=httpx.MockTransport(handle),
+                               on_session_created=lambda session_id: None)
+    answer = client.ask(contract, ctx)
+    assert answer.error == "STREAM_ERROR:ValueError:NOT_SSE_RESPONSE"
+    assert answer.response_body["remote_error"] == {
+        "respCode": "E999",
+        "respMsg": "task is not ready password=[REDACTED]",
+    }
 
 
 @pytest.mark.parametrize("bad", [frame("heartbeat", session_id="other"), frame("response.completed", response={"status": "in_progress"})])

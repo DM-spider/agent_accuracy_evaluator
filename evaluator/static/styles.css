@@ -39,6 +39,43 @@ button { cursor: pointer; }
 .brand { font-family: var(--font); font-size: 22px; letter-spacing: 0.04em; }
 .brand small { display: block; font-family: var(--font); font-size: 12px; color: var(--muted); letter-spacing: 0.18em; text-transform: uppercase; }
 .nav { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+.platform-controls { display: grid; gap: 10px; margin-bottom: 16px; }
+.platform-controls [hidden], .platform-controls p:empty { display: none; }
+.platform-controls select { max-width: 100%; }
+.platform-controls p { color: var(--stamp-fail); margin: 0; }
+.platform-controls p.platform-note { color: var(--muted); font-size: 13px; line-height: 1.6; }
+.platform-controls button:disabled, #new-run:disabled { opacity: 0.55; cursor: default; }
+.platform-login {
+  display: grid;
+  grid-template-columns: minmax(150px, 0.8fr) minmax(170px, 1fr) minmax(210px, 1.15fr) auto auto;
+  align-items: end;
+  gap: 10px 14px;
+  padding: 14px 16px;
+  background: #fff;
+  border: 1px solid var(--line);
+}
+.platform-login-head { grid-column: 1 / -1; display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; }
+.platform-login-head strong { font-size: 15px; }
+.platform-login-head span { color: var(--muted); font-size: 12px; }
+.platform-login label { display: grid; gap: 5px; color: var(--muted); font-size: 12px; }
+.platform-login input {
+  width: 100%;
+  min-width: 0;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  background: #fff;
+  color: var(--ink);
+}
+.captcha-field { display: grid; grid-template-columns: minmax(70px, 1fr) 112px; gap: 8px; align-items: center; }
+.captcha-field img {
+  display: block;
+  width: 112px;
+  height: 38px;
+  object-fit: cover;
+  border: 1px solid var(--line);
+  background: var(--paper-deep);
+  cursor: pointer;
+}
 .case-heading { display: flex; justify-content: space-between; gap: 12px; align-items: flex-start; flex-wrap: wrap; }
 .verdict-switch { display: flex; align-items: center; gap: 8px; flex-wrap: nowrap; }
 .verdict-btn {
@@ -420,6 +457,8 @@ pre { white-space: pre-wrap; overflow-wrap: anywhere; }
   .topbar { align-items: flex-start; flex-direction: column; }
   .brand { font-size: 20px; }
   .nav { width: 100%; }
+  .platform-login { grid-template-columns: 1fr; }
+  .platform-login-head { grid-column: 1; }
 }
 
 @media (max-width: 900px) {

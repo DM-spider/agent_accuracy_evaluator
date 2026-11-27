@@ -2,10 +2,10 @@
 """把一组问题逐条问给当前配置的业务平台智能体，导出「问题 | 结果」两列 Excel。
 
 用法：
-    python ask_questions_table.py --questions temp/questions_12.txt --out temp/回答_20261111.xlsx
+    python ask_questions_table.py --request-file temp/请求.txt --questions temp/questions_12.txt --out temp/回答.xlsx
 
 要点：
-- 复用 evaluator 的平台客户端与 platform.curl 配置；
+- 使用本次操作指定的私有请求文件连接到业务会话；
 - 平台同一会话串行排队，每题前先等会话空闲，避免拿到上一题的流；
 - 提问后按 session/history 校准，只认「本轮开始时间之后」的轮次，避免同名旧题串进来；
 - 结果原样写入 B 列，不截断、不改写。
@@ -20,23 +20,22 @@ import os
 import sys
 import time
 import unicodedata
-import uuid
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-import httpx
 from openpyxl import Workbook
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 
-from evaluator.agent_client import client_from_settings
+from evaluator.diagnostic_request import (
+    diagnostic_stream_client, fetch_history, read_diagnostic_request, wait_until_idle,
+)
 from evaluator.models import CaseContract
 from evaluator.paths import TOOL_ROOT
 from evaluator.run_context import build_run_context
 from evaluator.settings import load_settings
 
-PLATFORM_BASE = "https://assistant.sz-water.com.cn"
 MAX_ROW_HEIGHT = 409.5
 MAX_CELL_CHARS = 32000
 
@@ -48,67 +47,6 @@ def _utf8_stdout() -> None:
 
 def _norm(text: str) -> str:
     return "".join(str(text or "").split())
-
-
-def _platform_headers(platform: Dict[str, Any]) -> Dict[str, str]:
-    return {
-        "accept": "application/json",
-        "Cookie": f"SESSION_ID={platform.get('_login_session')}",
-        "x-session-id": platform.get("_login_session") or "",
-        "x-org-id": platform.get("org_id") or "",
-        "origin": platform.get("origin") or "",
-        "referer": platform.get("referer") or "",
-        "content-type": "application/json",
-    }
-
-
-def _client(platform: Dict[str, Any]) -> httpx.Client:
-    return httpx.Client(timeout=60, trust_env=bool(platform.get("trust_env", False)))
-
-
-def wait_until_idle(platform: Dict[str, Any], timeout_seconds: float, interval: float = 15.0) -> bool:
-    body = {"sessionId": platform.get("session_id"), "taskId": platform.get("task_id")}
-    headers = _platform_headers(platform)
-    deadline = time.time() + max(0.0, timeout_seconds)
-    with _client(platform) as client:
-        while True:
-            try:
-                status = client.post(PLATFORM_BASE + "/cc-control/api/user/mid-platform/session/status", json=body, headers=headers).json()
-                pending = client.post(
-                    PLATFORM_BASE + "/cc-control/api/user/mid-platform/task/pending-sessions", json=body, headers=headers
-                ).json()
-                state = str((status.get("data") or {}).get("sessionStatus") or "")
-                queued = len((pending.get("data") or {}).get("list") or [])
-            except Exception as exc:
-                print(f"  会话状态查询失败（{type(exc).__name__}），按空闲继续", flush=True)
-                return True
-            if state != "运行中" and queued == 0:
-                return True
-            if time.time() > deadline:
-                return False
-            print(f"  平台仍在执行上一轮（状态 {state or '未知'}，排队 {queued} 条），等待空闲…", flush=True)
-            time.sleep(interval)
-
-
-def fetch_history(platform: Dict[str, Any]) -> List[dict]:
-    body = {"sessionId": platform.get("session_id"), "taskId": platform.get("task_id")}
-    headers = _platform_headers(platform)
-    records: List[dict] = []
-    offset = 0
-    with _client(platform) as client:
-        while True:
-            payload = client.post(
-                PLATFORM_BASE + "/cc-control/api/user/mid-platform/session/history",
-                json={**body, "limit": 120, "offset": offset},
-                headers=headers,
-            ).json()
-            data = payload.get("data") or {}
-            chunk = data.get("data") or []
-            records.extend(chunk)
-            if str(data.get("hasMore")).lower() != "true" or not chunk:
-                break
-            offset = int(data.get("nextOffset") or offset + len(chunk))
-    return records
 
 
 def turns_with_time(records: List[dict]) -> List[dict]:
@@ -180,25 +118,8 @@ def _read_json(path: Path) -> Optional[Dict[str, Any]]:
         return None
 
 
-def create_task(platform: Dict[str, Any]) -> str:
-    """新建一个任务，返回 taskId（用于绕开旧任务里损坏的技能包副本）。"""
-    body = {
-        "taskName": "[个人空间]" + datetime.now().strftime("%Y-%m-%d %H:%M"),
-        "templateId": platform.get("template_id"),
-    }
-    with _client(platform) as client:
-        payload = client.post(PLATFORM_BASE + "/cc-control/api/user/mid-platform/task/create", json=body, headers=_platform_headers(platform)).json()
-    data = payload.get("data") or {}
-    task_id = str(data.get("taskId") or "")
-    if not data.get("success") or not task_id:
-        raise SystemExit(f"新建任务失败：{json.dumps(payload, ensure_ascii=False)[:300]}")
-    print(f"已新建任务 {task_id}")
-    return task_id
-
-
-def ask_all(questions: Sequence[str], settings: Dict[str, Any], answers_dir: Path, delay: float, wait_timeout: float) -> Tuple[Dict[int, str], bool]:
-    platform = settings.get("platform") or {}
-    client = client_from_settings(settings)
+def ask_all(questions: Sequence[str], platform: Dict[str, Any], answers_dir: Path, delay: float, wait_timeout: float) -> Tuple[Dict[int, str], bool]:
+    client = diagnostic_stream_client(platform)
     ctx = build_run_context(datetime.now())
     answers: Dict[int, str] = {}
     ok = True
@@ -317,14 +238,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     _utf8_stdout()
     parser = argparse.ArgumentParser(description="逐题提问并导出「问题 | 结果」两列 Excel")
     parser.add_argument("--questions", required=True, help="问题清单（每行一题）")
+    parser.add_argument("--request-file", type=Path, required=True, help="本次操作的私有请求文件")
     parser.add_argument("--out", required=True, help="输出 xlsx 路径")
     parser.add_argument("--answers", default=str(TOOL_ROOT / "temp" / "answers_table"), help="回答落盘目录")
     parser.add_argument("--delay", type=float, default=2.0, help="两题之间的间隔秒数")
     parser.add_argument("--wait-timeout", type=float, default=900.0, help="每问前等待平台空闲的最长秒数")
     parser.add_argument("--no-ask", action="store_true", help="不提问，直接从本轮历史重建（需配合 --since）")
     parser.add_argument("--since", default="", help="只认这个时间之后的回答，ISO 格式，默认当前时间")
-    parser.add_argument("--session-id", default="", help="覆盖配置里的 sessionId（换新会话时用，任务不变）")
-    parser.add_argument("--create-task", action="store_true", help="先新建一个任务再提问（旧任务工作区损坏时用）")
+    parser.add_argument("--session-id", default="", help="指定目标业务会话（任务不变）")
     args = parser.parse_args(argv)
 
     questions_path = Path(args.questions).resolve()
@@ -336,16 +257,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         raise SystemExit("问题清单为空")
     print(f"共 {len(questions)} 题，输出 {out_path}")
 
-    settings = load_settings()
-    platform = dict(settings.get("platform") or {})
-    if not platform.get("enabled") or not platform.get("url"):
-        raise SystemExit("platform 未启用或 platform.curl 未配置，无法提问。")
-    if args.create_task:
-        platform["task_id"] = create_task(platform)
-        platform["session_id"] = args.session_id.strip() or str(uuid.uuid4())
-    elif args.session_id:
+    try:
+        platform = {**load_settings()["platform"], **read_diagnostic_request(args.request_file)}
+    except ValueError as exc:
+        parser.error(str(exc))
+    if args.session_id:
         platform["session_id"] = args.session_id.strip()
-    settings["platform"] = platform
     print(f"平台会话 {platform.get('session_id')} / 任务 {platform.get('task_id')}")
 
     since = datetime.fromisoformat(args.since).timestamp() * 1000 if args.since else time.time() * 1000
@@ -353,7 +270,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     answers: Dict[int, str] = {}
     if not args.no_ask:
-        answers, ok = ask_all(questions, settings, Path(args.answers), args.delay, args.wait_timeout)
+        answers, ok = ask_all(questions, platform, Path(args.answers), args.delay, args.wait_timeout)
         if not ok:
             print("提问中断，尝试按会话历史校准已完成的题…")
 

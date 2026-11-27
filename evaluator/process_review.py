@@ -187,12 +187,11 @@ def review_process(
             _finding(
                 "PLATFORM_NO_RESPONSE",
                 "HIGH",
-                "平台没有响应，这一轮大概率没发出去",
-                "客户端一直没收到平台的任何数据，连 HTTP 响应头都没有。"
-                "这通常意味着任务没有在平台上创建（会话或任务已失效），刚才等的时间不会产出结果。",
+                "平台未返回响应头，执行状态待确认",
+                "客户端在等待上限内未收到 HTTP 响应头。需要在智能体工作台核对原请求的执行状态。",
             )
         )
-        suggestions.append("重新从浏览器复制 cURL 覆盖 platform.curl（会话可能已过期），确认平台侧能看到这条消息后再跑。")
+        suggestions.append("先在智能体工作台核对原请求是否执行完毕。授权过期时请回到工作台登录。")
 
     if completion_status and completion_status != "completed" and not no_response:
         findings.append(

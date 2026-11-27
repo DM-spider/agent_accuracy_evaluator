@@ -12,6 +12,8 @@ from pathlib import Path
 from evaluator.evaluation_metrics import run_evaluation_metrics
 from evaluator.models import CaseContract
 from evaluator.normalizer import parse_number
+from evaluator.process_review import STATUS_LABELS as PROCESS_STEP_STATUSES
+from evaluator.process_review import review_from_process
 from evaluator.reconcile import align_rows
 from evaluator.verdict import ISSUE_LABELS
 
@@ -22,6 +24,13 @@ DIMENSIONS = {
 VERDICTS = {"QUALIFIED": "合格", "PARTIAL": "部分作答", "UNQUALIFIED": "不合格", "UNEVALUABLE": "无法评估"}
 STATUSES = {"MATCH": "一致", "PARTIAL": "部分一致", "MISMATCH": "不一致", "UNKNOWN": "待确认", "NA": "不适用"}
 RUN_STATUSES = {"COMPLETED": "已完成", "RUNNING": "运行中", "PENDING": "待执行", "FAILED": "执行失败", "INTERRUPTED": "已中断"}
+PROCESS_VERDICTS = {
+    "PROCESS_HEALTHY": ("MATCH", "未发现明显过程问题"),
+    "PROCESS_ATTENTION": ("UNEVALUABLE", "存在需要关注的过程问题"),
+    "PROCESS_RISK": ("ERROR", "存在明显过程问题"),
+    "PROCESS_UNKNOWN": ("UNKNOWN", "过程证据不足"),
+}
+RESPONSE_STATUSES = {"completed": "已完成", "failed": "失败", "not_sent": "未发送", "unknown": "未确认"}
 
 
 def text(value):
@@ -270,7 +279,57 @@ def differences_html(differences, measures):
     return table(["问题类型", "数据位置", "指标 / 字段", "回答值", "基准值", "标准化差值", "差异率", "说明 / 证据"], rows, "diff-table", (3, 4, 5, 6))
 
 
-def case_html(case, index, contract):
+def process_html(process, review, result, index):
+    heading = f'<section class="case-process" id="process-{index}"><h3>执行过程</h3>'
+    if not process:
+        return heading + '<p class="note">本题未记录执行过程。</p></section>'
+
+    summary = process.get("summary") or {}
+    timings = result.get("agent_timings") or {}
+    completion = summary.get("completion_status") or result.get("completion_status")
+    verdict_status, verdict_label = PROCESS_VERDICTS[review["verdict"]]
+    facts = [
+        ("回答终态", RESPONSE_STATUSES.get(completion, "未记录")),
+        ("首段回答", duration(timings.get("first_answer_ms"))),
+        ("完整响应", duration(timings.get("completed_ms"))),
+        ("传输总耗时", duration(timings.get("transport_total_ms", summary.get("total_ms")))),
+        ("工具调用", f'{review["stats"]["tool_calls"]} 次'),
+        ("过程评测", tag(verdict_status, verdict_label)),
+    ]
+    overview = '<dl class="case-facts">' + "".join(f"<div><dt>{label}</dt><dd>{content}</dd></div>" for label, content in facts) + "</dl>"
+
+    # 离线报告只带结构化步骤摘要与问题标题，避免转发轨迹中的命令、参数或输出。
+    steps = process.get("steps") or [
+        item["step"] for item in process.get("timeline") or [] if item.get("kind") == "step"
+    ]
+    rows = []
+    for sequence, step in enumerate(steps, start=1):
+        step_type = {"shell": "命令调用", "poll": "状态轮询"}.get(step.get("type"), "工具调用")
+        if step.get("calls") or step.get("codes"):
+            step_type = "取数调用"
+        rows.append([
+            str(sequence),
+            duration(step.get("t_ms")),
+            step_type,
+            PROCESS_STEP_STATUSES.get(step.get("status"), "未记录"),
+            duration(step.get("latency_ms")),
+            num4(number(step.get("rows"))),
+        ])
+    warnings = ""
+    if process.get("truncated") or "TRACE_TRUNCATED" in (process.get("flags") or []) or review["stats"]["tool_calls"] > len(rows):
+        warnings = '<p class="notice">执行过程记录不完整，以下仅展示已保存的步骤。</p>'
+    timeline = table(["调用", "相对时间", "类型", "结果", "耗时", "返回行数"], rows, numeric_cols=(0, 1, 4, 5)) if rows else '<p class="note">未记录工具调用步骤。</p>'
+    findings = []
+    for finding in review["findings"]:
+        calls = [match.group(0) for ref in finding["evidence"] if (match := re.match(r"第 [0-9]+ 次调用", ref))]
+        location = f'（{"、".join(calls)}）' if calls else ""
+        findings.append(f'<li>{h(finding["severity_label"])} · {h(finding["title"])}{location}</li>')
+    findings_html = '<h4>过程异常</h4><ul class="formula">' + "".join(findings) + "</ul>" if findings else ""
+    detail = disclosure("查看关键步骤与过程异常", '<h4>执行时间轴</h4>' + timeline + findings_html)
+    return heading + overview + warnings + detail + "</section>"
+
+
+def case_html(case, index, contract, process, process_review):
     item, detail, judgment = case
     result = detail.get("result") or item
     artifact = detail.get("llm_evaluation") or {}
@@ -319,6 +378,7 @@ def case_html(case, index, contract):
         + f'<h3>已记录的 {len(differences)} 条差异</h3>'
         + differences_html(differences, contract.get("measures") or {})
         + '<p class="note">差值与差异率仅对完成标准化的数值错误计算。基准为零时不计算差异率，未标准化时显示“—”。明细数量仅统计已保存的差异记录，不按评估摘要推算异常数量。</p>'
+        + process_html(process, process_review, result, index)
         + rechecks
         + disclosure("技术附录：取数条件与执行记录", technical)
         + '</div>'
@@ -328,13 +388,15 @@ def case_html(case, index, contract):
 
 REPORT_SCRIPT = r"""
 const evidence = [...document.querySelectorAll('details')];
-// 点目录/题号跳转时，目标题目自动展开，不用再点一次
 function openHash() {
-  if (!location.hash) return;
-  const target = document.querySelector(location.hash);
-  if (!target) return;
-  const details = target.matches('details') ? target : target.querySelector('details');
-  if (details) details.open = true;
+  const target = document.getElementById(location.hash.slice(1));
+  const card = target?.closest('[data-case-detail]');
+  if (!card) return;
+  if (card.hidden) resetFilters();
+  card.open = true;
+  const processDetails = target.querySelector(':scope > details');
+  if (target !== card && processDetails) processDetails.open = true;
+  target.scrollIntoView();
 }
 window.addEventListener('load', openHash);
 window.addEventListener('hashchange', openHash);
@@ -355,8 +417,9 @@ function filter() {
   document.getElementById('visible-count').textContent = `显示 ${rows.filter(row => !row.hidden).length} / ${rows.length} 题`;
   document.getElementById('filter-empty').hidden = rows.some(row => !row.hidden);
 }
+function resetFilters() { search.value = ''; status.value = ''; filter(); }
 search.oninput = filter; status.onchange = filter;
-document.getElementById('reset').onclick = () => { search.value = ''; status.value = ''; filter(); };
+document.getElementById('reset').onclick = resetFilters;
 let printState = null;
 window.addEventListener('beforeprint', () => {
   if (printState === null) printState = {open: evidence.map(item => item.open), hidden: [...rows, ...cards].map(item => item.hidden)};
@@ -436,7 +499,8 @@ def build_report(repo, run_id, contracts):
             codes = set(judgment.get("issue_codes") or [])
             codes.update(diff.get("type") for diff in ((detail.get("llm_evaluation") or {}).get("evaluation") or {}).get("differences") or [] if diff.get("type"))
             issue_counts.update(codes)
-    list_rows, sections = [], []
+    list_rows, sections, process_issues = [], [], []
+    process_recorded = 0
     for index, case in enumerate(cases):
         item, detail, judgment = case
         contract = contract_map.get(item["case_id"], {})
@@ -444,7 +508,29 @@ def build_report(repo, run_id, contracts):
         question = result.get("question") or contract.get("question") or "未记录问题"
         reason = judgment.get("reason_label") or ("尚无评估" if not judgment.get("has_evaluation") else "未记录主要问题")
         list_rows.append(f'<tr data-case-row data-verdict="{h(judgment["final_verdict"])}"><td><a href="#case-{index}">{h(item["case_id"])}</a></td><td>{h(question)}</td><td>{tag(judgment["final_verdict"])}</td><td>{h(reason)}</td><td class="num">{judgment["differences_count"]}</td></tr>')
-        sections.append(case_html(case, index, contract))
+        process = detail.get("process") or {}
+        process_review = None
+        if process:
+            process_recorded += 1
+            process_review = review_from_process(
+                process,
+                (detail.get("agent_answer") or {}).get("text") or "",
+                result.get("agent_timings") or {},
+            )
+            findings = process_review["findings"]
+            if findings:
+                titles = [finding["title"] for finding in findings[:2]]
+                if len(findings) > len(titles):
+                    titles.append(f"另有 {len(findings) - len(titles)} 项")
+                process_issues.append([f'<a href="#process-{index}">{h(item["case_id"])}</a>', h(titles)])
+        sections.append(case_html(case, index, contract, process, process_review))
+    process_overview = (
+        '<h3 id="process-overview">执行过程摘要</h3>'
+        f'<p class="note">已记录过程 {process_recorded} / {len(cases)} 题 · '
+        f'发现过程问题 {len(process_issues)} 题</p>'
+    )
+    if process_issues:
+        process_overview += table(["题号", "主要过程问题"], process_issues)
     options = "".join(f'<option value="{key}">{label}</option>' for key, label in VERDICTS.items())
     table_list = f'<div class="scroll" tabindex="0" role="region" aria-label="全部题目清单，可横向滚动"><table class="case-list"><thead><tr><th>题号</th><th>业务问题</th><th>最终结论</th><th>自动评估主要问题</th><th>差异条数</th></tr></thead><tbody>{"".join(list_rows)}</tbody></table></div>'
     suggestions = []
@@ -465,8 +551,8 @@ def build_report(repo, run_id, contracts):
     status_summary = " · ".join(f"{label} {counts[key]} 题" for key, label in VERDICTS.items())
     return f'''<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>智能体评估报告 · {h(run_id)}</title><style>{css}</style></head><body>
 <div class="toolbar"><span>智能体评估报告 · 可离线阅读</span><button type="button" id="expand">展开全部证据</button><button type="button" id="collapse">收起证据</button><button type="button" id="print">打印 / 另存 PDF</button></div><main class="report">
-<header class="cover"><div class="eyebrow">漏损问数核验 · 评估结果报告</div><h1>{h(title)}</h1><div class="sub"><span>智能体：{h(run.get("agent_name") or "本次问数评估")}</span><span>批次：{h(run_id)}</span><span>状态：{h(RUN_STATUSES.get(run_status, run_status))}</span><span>最近评估：{h(local_time(timestamp))}（北京时间）</span></div><nav aria-label="报告目录"><a href="#overview">结果概览</a><a href="#dimensions">七维诊断</a><a href="#cases">问题与证据</a><a href="#actions">改进建议</a><a href="#method">指标口径</a></nav></header>
-<section class="section {overview_class}" id="overview"><div class="section-title"><span class="index">01</span><h2>本次结果概览</h2></div><div class="conclusion"><h3>{h(title)}</h3><p>{h(conclusion)}</p></div>{warnings}<div class="kpis">{kpis}</div><p class="note">{status_summary}。结论仅适用于本次样本，不据此推断产品整体质量。</p>{distribution}</section>
+<header class="cover"><div class="eyebrow">漏损问数核验 · 评估结果报告</div><h1>{h(title)}</h1><div class="sub"><span>智能体：{h(run.get("agent_name") or "本次问数评估")}</span><span>批次：{h(run_id)}</span><span>状态：{h(RUN_STATUSES.get(run_status, run_status))}</span><span>最近评估：{h(local_time(timestamp))}（北京时间）</span></div><nav aria-label="报告目录"><a href="#overview">结果概览</a><a href="#process-overview">执行过程摘要</a><a href="#dimensions">七维诊断</a><a href="#cases">问题与证据</a><a href="#actions">改进建议</a><a href="#method">指标口径</a></nav></header>
+<section class="section {overview_class}" id="overview"><div class="section-title"><span class="index">01</span><h2>本次结果概览</h2></div><div class="conclusion"><h3>{h(title)}</h3><p>{h(conclusion)}</p></div>{warnings}<div class="kpis">{kpis}</div><p class="note">{status_summary}。结论仅适用于本次样本，不据此推断产品整体质量。</p>{distribution}{process_overview}</section>
 <section class="section" id="dimensions"><div class="section-title"><span class="index">02</span><h2>七维核验结果</h2></div><div class="dimensions">{"".join(dim_cards)}</div><p class="note">各维度一致率 = 一致题数 / 可核验题数；待确认与不适用不进入分母。维度来源于自动评估，不随人工结论调整改变。</p></section>
 <section class="section" id="cases"><div class="section-title"><span class="index">03</span><h2>问题清单与核验证据</h2></div><div class="report-filters"><label for="search">查找题目</label><input id="search" type="search" placeholder="题号、问题或关键词"><label for="status">结论</label><select id="status"><option value="">全部结论</option>{options}</select><button id="reset" type="button">重置</button><span id="visible-count" class="note" aria-live="polite">显示 {len(cases)} / {len(cases)} 题</span></div><p class="note">筛选仅影响题目清单；首页统计与下方完整证据保持整批范围。点击题号定位详情。</p>{table_list}<p id="filter-empty" class="empty" hidden>没有符合筛选条件的题目。</p><div class="case-stack"><h3 class="case-stack-title">题目详情</h3>{"".join(sections) if sections else '<p class="empty">本批次尚无题目结果。</p>'}</div></section>
 <section class="section" id="actions"><div class="section-title"><span class="index">04</span><h2>建议的核对与复测事项</h2></div><p class="note">以下为基于本批次问题类型的建议，尚未执行；不代表已经确定根因。</p><div class="actions">{actions}</div></section>

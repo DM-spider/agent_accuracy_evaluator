@@ -187,7 +187,7 @@ def test_platform_no_response_is_reported_specifically():
     assert "EXECUTION_INCOMPLETE" not in codes
     assert "EXECUTION_ERROR" not in codes
     assert review["verdict"] == "PROCESS_RISK"
-    assert any("cURL" in item for item in review["suggestions"])
+    assert any("工作台核对原请求" in item for item in review["suggestions"])
 
 
 def test_exploration_heavy_when_shell_outnumbers_data_calls():

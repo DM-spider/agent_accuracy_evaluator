@@ -34,6 +34,11 @@ def test_period_resolvers():
     assert jan_jun["period_0"] == 202601 and jan_jun["period_5"] == 202606
     jan_may = params_for_resolver(ctx, "jan_may_series")
     assert jan_may["period_0"] == 202601 and jan_may["period_4"] == 202605
+    last6 = params_for_resolver(ctx, "last_6_months")
+    assert last6["period_0"] == 202602 and last6["period_5"] == 202607
+    assert last6["start_date"] == "2026-02-01"
+    assert last6["end_date"] == "2026-08-01"
+    assert last6["next_month_start"] == "2026-08-01"
     mj = params_for_resolver(ctx, "may_jul_range")
     assert mj["start_date"] == "2026-05-01" and mj["end_date"] == "2026-08-01"
     ytd = params_for_resolver(ctx, "ytd_range")

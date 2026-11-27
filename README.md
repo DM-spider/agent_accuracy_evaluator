@@ -34,46 +34,16 @@
 
 ## 配置
 
-所有生产配置和凭证只从 `config/settings.toml` 读取。`config/settings.toml` 含本机凭证，已被 Git 忽略；`runtime/` 运行产物同样不入库，启动时自动创建。
+部署配置填写在私有的 `config/settings.toml` 中。 [完整配置示例](config/settings.example.toml)
 
-```toml
-[app]
-host = "127.0.0.1"
-port = 8765
-timezone = "Asia/Shanghai"
-open_browser = true
+| 配置 | 用途 |
+|---|---|
+| `[app]`、`[paths]`、`[watermark]` | 服务地址、运行目录和数据水位检查 |
+| `[database]`、`[evaluator_llm]` | 只读数据库和评估模型的服务凭证 |
+| `[platform]` | 业务平台请求超时、重试和代理 |
+| `[agent]` | `platform.enabled = false` 时使用的普通 HTTP 智能体接口 |
 
-[paths]
-golden_dir = ""    # 留空 = 本项目 data/golden
-runtime_dir = ""   # 留空 = 本项目 runtime
-
-[database]
-host = "127.0.0.1"
-port = 5432
-name = "example_db"
-user = ""
-password = ""      # 只写在本文件，不提交 Git
-
-[agent]
-url = ""
-token = ""         # 普通 HTTP 智能体密钥只写在本文件
-
-[evaluator_llm]
-enabled = true
-base_url = "https://api.deepseek.com"
-model = "deepseek-flash"
-api_key = ""       # 评估模型密钥只写在本文件
-timeout_seconds = 90
-retries = 2
-temperature = 0
-max_output_tokens = 8000
-max_input_chars = 500000
-min_confidence = 0.70
-prompt_version = "v1"
-```
-
-实时模式走业务平台会话时，按 [真实接口接入使用说明](docs/真实接口接入使用说明.md) 粘贴 `platform.curl`。
-实时测评需要配置数据库、智能体接口与评估 LLM；未配置时可在页面浏览黄金集目录，但无法起批。
+业务平台启用后，测评人员在首页填写被授权账号、密码和图形验证码。登录凭证只保存在测评进程内存中，密码不写入配置或批次数据。 [真实接口接入使用说明](docs/真实接口接入使用说明.md#连接业务平台)
 
 ## 启动
 
@@ -113,7 +83,11 @@ python start.py
 
 ### 1. 首页：新建测评
 
-打开 `http://127.0.0.1:8765/`，首页是「历史测评批次」列表和健康状态。点右上角 **「新建测评」**，弹窗里选：
+打开 `http://127.0.0.1:8765/`，在首页填写被授权的业务平台账号、密码和图形验证码。登录后点 **「新建测试会话」**，测评平台会在业务工作台的原生个人空间（任务区）创建一个 `[个人空间]测评-...` 任务，再点 **「新建测评」** 选择题目。业务会话 ID 在首题发送后生成，后续题目继续使用该会话。切换账号时点 **「切换账号」** 后重新登录。
+
+首问的模型代码由业务平台当前智能体模板动态读取。模板以后切换模型时，不需要再修改本地配置或重新粘贴 cURL。
+
+每个测试会话对应个人空间中的一个独立任务。停留在业务工作台任务列表时，需要刷新页面才能看到测评平台刚创建的任务；自动测评进行中请保持同一会话页面关闭。历史项目空间和任务原样保留。
 
 | 配置项 | 说明 |
 |---|---|

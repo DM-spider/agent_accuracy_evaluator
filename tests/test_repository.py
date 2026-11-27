@@ -1,4 +1,6 @@
 # -*- coding: utf-8 -*-
+import sqlite3
+
 from evaluator.models import (
     REQUIRED_DIMENSIONS,
     CaseMetrics,
@@ -100,3 +102,57 @@ def test_llm_evaluation_files_and_index_have_no_api_key(tmp_path):
         assert "api_key" not in columns
         row = conn.execute("SELECT * FROM llm_evaluations WHERE run_id='r1'").fetchone()
         assert row["verdict"] == "QUALIFIED"
+
+
+def test_platform_sessions_migrate_to_personal_tasks(tmp_path):
+    db_path = tmp_path / "e.db"
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            """CREATE TABLE platform_sessions (
+                ref TEXT PRIMARY KEY,
+                profile_id TEXT NOT NULL,
+                session_id TEXT UNIQUE,
+                task_id TEXT UNIQUE,
+                space_name TEXT,
+                retired INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL
+            )"""
+        )
+        conn.execute(
+            """INSERT INTO platform_sessions
+               (ref, profile_id, session_id, task_id, space_name, retired, created_at)
+               VALUES ('old-ref', 'profile', 'old-session', 'old-space', '历史空间', 0, 'now')"""
+        )
+        conn.execute(
+            """CREATE TABLE platform_default_spaces (
+                profile_id TEXT PRIMARY KEY,
+                space_id TEXT NOT NULL,
+                space_name TEXT,
+                updated_at TEXT NOT NULL
+            )"""
+        )
+
+    repo = Repository(db_path=db_path, runs_dir=tmp_path / "runs")
+    assert repo.reserve_platform_session("ref-a", "profile")
+    repo.finish_platform_session("ref-a", "personal-task-a", "个人空间")
+    repo.bind_platform_session("ref-a", "session-a")
+
+    with repo._connect() as conn:
+        schema = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'platform_sessions'"
+        ).fetchone()[0]
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(platform_sessions)")}
+        default_spaces = conn.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'platform_default_spaces'"
+        ).fetchone()
+    assert "task_id TEXT UNIQUE" not in schema
+    assert "task_name" in columns and "space_name" not in columns
+    assert default_spaces is None
+    old = repo.get_platform_session("old-ref")
+    assert old["task_id"] == "old-space"
+    assert old["task_name"] == "历史空间"
+    assert old["retired"] == 1
+    fresh = repo.get_platform_session("ref-a")
+    assert fresh["task_id"] == "personal-task-a"
+    assert fresh["task_name"] == "个人空间"
+    assert repo.get_platform_session("ref-a")["session_id"] == "session-a"

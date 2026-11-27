@@ -64,3 +64,18 @@ def test_contract_path_is_fixed_and_runtime_dir_follows_settings(tmp_path, monke
     assert resolve_contracts_path().name == "contracts.json"
     configure_paths(settings)
     assert runtime_dir() == tmp_path / "toml-runtime"
+
+
+def test_platform_config_is_limited_to_operational_parameters(tmp_path):
+    path = _write_settings(tmp_path, """
+[platform]
+enabled = true
+headers_timeout_seconds = 12
+browser_authorization = true
+curl = "not a request"
+authorization_file = "missing.env"
+org_id = "test-org"
+""")
+    platform = settings_mod.load_settings(path)["platform"]
+    assert platform["enabled"] and platform["headers_timeout_seconds"] == 12
+    assert {"browser_authorization", "curl", "authorization_file", "org_id"}.isdisjoint(platform)

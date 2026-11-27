@@ -148,7 +148,14 @@ def params_for_resolver(ctx: RunContext, resolver: str) -> Dict[str, Any]:
             "end_date": iso(ym_last_day(period)),
         }
     if resolver == "last_6_months":
-        return {f"period_{i}": int(ym) for i, ym in enumerate(ctx.last_6_months)}
+        first_period = int(ctx.last_6_months[0])
+        end_period = ym_shift(int(ctx.last_6_months[-1]), 1)
+        return {
+            **{f"period_{i}": int(ym) for i, ym in enumerate(ctx.last_6_months)},
+            "start_date": iso(ym_first_day(first_period)),
+            "end_date": iso(ym_first_day(end_period)),
+            "next_month_start": iso(ym_first_day(end_period)),
+        }
     if resolver == "yoy_mom":
         period = int(ctx.effective_year_month)
         return {

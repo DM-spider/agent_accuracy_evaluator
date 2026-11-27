@@ -77,6 +77,42 @@ def test_manual_override_preserves_auto_evidence_and_all_cases(tmp_path):
     assert "产销差专题" in html and "漏损率专题" in html
 
 
+def test_export_includes_process_summary_and_safe_timeline(tmp_path, monkeypatch):
+    timeout_step = {
+        "type": "shell", "t_ms": 500, "latency_ms": 9200, "status": "timeout",
+        "command": "PRIVATE_COMMAND", "params": {"authorization": "PRIVATE_PARAMETER"},
+        "excerpt": "PRIVATE_OUTPUT", "codes": ["PRIVATE_CODE"],
+    }
+    normal = entry("CX-1", "QUALIFIED", process={
+        "summary": {"completion_status": "completed"},
+        "counts": {"tool_calls": 1, "ok": 1},
+        "steps": [{"t_ms": 400, "status": "ok", "rows": 0}],
+    })
+    timeout = entry("CX-2", process={
+        "summary": {"completion_status": "failed", "error": "PRIVATE_ERROR", "total_ms": 9700},
+        "counts": {"tool_calls": 1, "timeout": 1},
+        "timeline": [{"kind": "step", "step": timeout_step}, {"kind": "thought", "text": "PRIVATE_THOUGHT"}],
+        "review": {"verdict": "PROCESS_HEALTHY"},
+        "narrative": {"walk": ["PRIVATE_NARRATIVE"]},
+        "truncated": True,
+    })
+    timeout["result"]["agent_timings"] = {"first_answer_ms": 220}
+    monkeypatch.setattr("evaluator.exporter.load_contracts", lambda: [])
+    destination = tmp_path / "report.html"
+    export_html(ReportRepo(tmp_path, [normal, timeout, entry("CX-3")]), "r", destination)
+    html = destination.read_text(encoding="utf-8")
+
+    assert "已记录过程 2 / 3 题 · 发现过程问题 1 题" in html
+    assert '<a href="#process-0">CX-2</a>' in html
+    assert 'id="process-0"><h3>执行过程</h3>' in html
+    assert "1 次调用超时（第 1 次调用）" in html
+    assert "0.22 秒" in html and "0.50 秒" in html and "9.20 秒" in html and "9.70 秒" in html
+    assert "未发现明显过程问题" in html
+    assert "执行过程记录不完整" in html
+    assert "本题未记录执行过程" in html
+    assert "PRIVATE_" not in html
+
+
 def test_empty_batch_does_not_invent_zero_accuracy(tmp_path):
     repo = ReportRepo(tmp_path, [])
     repo.run["status"] = "RUNNING"

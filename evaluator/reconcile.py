@@ -380,7 +380,7 @@ def align_rows(
                           "context": block.get("context", "")} for score, block, _entries, _scales, _cols in picked]
 
     answer_cells: Dict[str, Dict[str, str]] = {}
-    scales_by_measure: Dict[str, float] = {measure: 1.0 for measure in measures}
+    scales_by_measure: Dict[str, float] = {}
     ordered_measures: List[str] = []
     for _score, _block, entries, scales, columns in picked:
         for measure, scale in (scales or {}).items():

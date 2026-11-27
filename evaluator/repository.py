@@ -74,6 +74,15 @@ CREATE TABLE IF NOT EXISTS llm_evaluations (
     created_at TEXT,
     PRIMARY KEY (run_id, case_id)
 );
+CREATE TABLE IF NOT EXISTS platform_sessions (
+    ref TEXT PRIMARY KEY,
+    profile_id TEXT NOT NULL,
+    session_id TEXT UNIQUE,
+    task_id TEXT,
+    task_name TEXT,
+    retired INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL
+);
 """
 
 
@@ -107,6 +116,87 @@ class Repository:
         note_cols = {row[1] for row in conn.execute("PRAGMA table_info(review_notes)")}
         if "verdict" not in note_cols:
             conn.execute("ALTER TABLE review_notes ADD COLUMN verdict TEXT")
+        session_cols = {row[1] for row in conn.execute("PRAGMA table_info(platform_sessions)")}
+        if "retired" not in session_cols:
+            conn.execute("ALTER TABLE platform_sessions ADD COLUMN retired INTEGER NOT NULL DEFAULT 0")
+        session_schema = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'platform_sessions'"
+        ).fetchone()[0]
+        if "task_id TEXT UNIQUE" in session_schema or "space_name" in session_cols or "task_name" not in session_cols:
+            conn.execute("ALTER TABLE platform_sessions RENAME TO platform_sessions_old")
+            conn.execute(
+                """CREATE TABLE platform_sessions (
+                    ref TEXT PRIMARY KEY,
+                    profile_id TEXT NOT NULL,
+                    session_id TEXT UNIQUE,
+                    task_id TEXT,
+                    task_name TEXT,
+                    retired INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL
+                )"""
+            )
+            task_name_source = "space_name" if "space_name" in session_cols else "NULL"
+            retired_source = "CASE WHEN space_name IS NOT NULL THEN 1 ELSE retired END" \
+                if "space_name" in session_cols else "retired"
+            conn.execute(
+                f"""INSERT INTO platform_sessions
+                    (ref, profile_id, session_id, task_id, task_name, retired, created_at)
+                    SELECT ref, profile_id, session_id, task_id,
+                           {task_name_source}, {retired_source}, created_at
+                    FROM platform_sessions_old"""
+            )
+            conn.execute("DROP TABLE platform_sessions_old")
+        conn.execute("DROP TABLE IF EXISTS platform_default_spaces")
+
+    def reserve_platform_session(
+        self,
+        ref: str,
+        profile_id: str,
+        task_id: Optional[str] = None,
+        task_name: Optional[str] = None,
+    ) -> bool:
+        with self._connect() as conn:
+            return conn.execute(
+                """INSERT OR IGNORE INTO platform_sessions
+                   (ref, profile_id, task_id, task_name, created_at)
+                   VALUES (?, ?, ?, ?, ?)""",
+                (ref, profile_id, task_id, task_name, _now()),
+            ).rowcount == 1
+
+    def finish_platform_session(self, ref: str, task_id: str, task_name: Optional[str] = None) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE platform_sessions SET task_id = ?, task_name = COALESCE(?, task_name) WHERE ref = ?",
+                (task_id, task_name, ref),
+            )
+
+    def bind_platform_session(self, ref: str, session_id: str) -> None:
+        with self._connect() as conn:
+            updated = conn.execute(
+                "UPDATE platform_sessions SET session_id = ? WHERE ref = ? AND (session_id IS NULL OR session_id = ?)",
+                (session_id, ref, session_id),
+            )
+            if updated.rowcount != 1:
+                raise ValueError("SESSION_MISMATCH")
+
+    def retire_platform_session(self, ref: str) -> None:
+        with self._connect() as conn:
+            conn.execute("UPDATE platform_sessions SET retired = 1 WHERE ref = ? AND session_id IS NULL", (ref,))
+
+    def discard_platform_reservation(self, ref: str) -> None:
+        with self._connect() as conn:
+            conn.execute("DELETE FROM platform_sessions WHERE ref = ? AND session_id IS NULL", (ref,))
+
+    def get_platform_session(self, ref: str) -> Optional[Dict[str, Any]]:
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM platform_sessions WHERE ref = ?", (ref,)).fetchone()
+        return dict(row) if row else None
+
+    def list_platform_sessions(self, profile_id: str) -> List[Dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute("SELECT * FROM platform_sessions WHERE task_id IS NOT NULL AND profile_id = ? ORDER BY created_at DESC",
+                                (profile_id,))
+            return [dict(row) for row in rows]
 
     def run_dir(self, run_id: str) -> Path:
         path = self.runs_dir / run_id
