@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime
 from enum import Enum
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -152,6 +152,20 @@ class CoveragePolicy(BaseModel):
         return value
 
 
+class ReportSpec(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    period: Literal[
+        "last_week", "last_seven_days", "this_week", "last_month", "september_2026",
+        "previous_report", "latest_available", "unspecified",
+    ]
+    delivery: Literal["inline", "preview", "markdown", "html"]
+    checks: Dict[str, str] = Field(default_factory=dict)
+    source_case_id: Optional[str] = None
+    scope: Optional[str] = None
+    allow_no_data: bool = False
+
+
 class CaseContract(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -176,6 +190,7 @@ class CaseContract(BaseModel):
     roles: List[str] = Field(default_factory=list)
     review_required: List[str] = Field(default_factory=list)
     not_scored_reason: Optional[str] = None
+    report_spec: Optional[ReportSpec] = None
 
     @model_validator(mode="after")
     def _numeric_contract(self) -> "CaseContract":

@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>数值准确性测评</title>
-  <link rel="stylesheet" href="/static/styles.css?v=20261127d">
+  <link rel="stylesheet" href="/static/styles.css?v=report-evaluation">
 </head>
 <body>
   <header class="topbar">
@@ -47,7 +47,7 @@
         <a class="btn ghost" id="open-workbench-session" target="_blank" rel="noopener" hidden>在工作台打开（需同账号）</a>
         <button class="btn ghost" id="workbench-logout" type="button" hidden>切换账号</button>
       </div>
-      <p class="platform-note" id="platform-session-help" hidden>测试会话统一创建在业务工作台的个人空间（任务区）。首题发出后生成具体会话。浏览器里的工作台账号需与这里一致；工作台任务列表需要手动刷新后查看。自动测评进行中请保持该会话页面关闭，否则会抢占同一会话的消息流。</p>
+      <p class="platform-note" id="platform-session-help" hidden>测试会话直接创建在业务工作台的任务区，不创建项目空间。首题发出后生成具体会话。浏览器里的工作台账号需与这里一致；工作台任务列表需要手动刷新后查看。自动测评进行中请保持该会话页面关闭，否则会抢占同一会话的消息流。</p>
       <div class="nav" id="pending-platform-sessions" hidden>
         <label for="pending-platform-session">待确认会话</label>
         <select id="pending-platform-session"></select>
@@ -71,6 +71,7 @@
           <option value="percategoryrandom5">每类随机 5 题（25 题）</option>
           <option value="custom">指定题号</option>
           <option value="adhoc">自定义题目（临时题）</option>
+          <option value="report">智能体输出报告（10 题）</option>
           <option value="all">全部</option>
         </select>
         <div id="custom-ids" hidden>
@@ -81,6 +82,15 @@
           <label>题目（一行一题；命中黄金题用原题，未命中套用占位基准）</label>
           <textarea id="adhoc-text" rows="6" placeholder="本分公司现在高漏耗小区有哪些？&#10;兴华花园漏损率趋势如何？"></textarea>
         </div>
+        <fieldset id="report-questions" class="report-questions" hidden>
+          <legend>报告评测题</legend>
+          <p class="muted">勾选本次要跑的题。HTML 导出题会带上前置专项，使用同一测试会话。</p>
+          <div class="nav report-selection" id="report-selection" hidden>
+            <button type="button" class="btn ghost" data-report-select="all">全选</button>
+            <button type="button" class="btn ghost" data-report-select="none">清空</button>
+          </div>
+          <div id="report-case-options" aria-live="polite"></div>
+        </fieldset>
       </div>
       <label>基准时间（实时批次固定用当前时间，不可指定）</label>
       <input id="anchor" placeholder="2026-08-17T10:00:00+08:00">
@@ -93,6 +103,6 @@
       </div>
     </div>
   </div>
-  <script src="/static/app.js?v=20261127i"></script>
+  <script src="/static/app.js?v=task-session"></script>
 </body>
 </html>

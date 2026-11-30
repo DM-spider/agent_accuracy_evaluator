@@ -2,11 +2,15 @@
 from __future__ import annotations
 
 import base64
+import json
+import math
+import os
 import re
 import secrets
 import threading
 import time
 from dataclasses import dataclass, field
+from pathlib import Path
 from urllib.parse import parse_qsl, urlsplit
 
 import httpx
@@ -25,6 +29,7 @@ AUTH_CODE_LOGIN_PATH = "/cc-control/api/public/login"
 AUTH_COOKIE = "evaluator_workbench"
 CHALLENGE_TTL = 300
 AUTH_TTL = 8 * 3600
+PERSISTENCE_FILE = "workbench_login.json"
 CAPTCHA_MAX_BYTES = 256_000
 
 # 平台登录页在前端脚本中保留的默认公钥。公开配置未返回 modulus 时使用同一把公钥。
@@ -134,12 +139,15 @@ class WorkbenchIdentity:
 
 
 class WorkbenchAuthorization:
-    def __init__(self, *, trust_env=False, transport=None):
+    def __init__(self, *, trust_env=False, transport=None, sessions_path=None, ttl_seconds=AUTH_TTL):
         self._challenges: dict[str, tuple[float, str]] = {}
         self._sessions: dict[str, tuple[float, WorkbenchIdentity]] = {}
         self._lock = threading.Lock()
         self.trust_env = trust_env
         self.transport = transport
+        self.ttl_seconds = int(ttl_seconds)
+        self.sessions_path = Path(sessions_path) if sessions_path else None
+        self._load_persisted()
 
     def _client(self):
         return httpx.Client(timeout=8, follow_redirects=False, trust_env=self.trust_env, transport=self.transport)
@@ -172,8 +180,95 @@ class WorkbenchAuthorization:
         now = time.monotonic()
         with self._lock:
             self._sessions = {token: entry for token, entry in self._sessions.items() if entry[0] > now}
-            self._sessions[key] = (now + AUTH_TTL, identity)
+            self._sessions[key] = (now + self.ttl_seconds, identity)
+        self._persist()
         return key
+
+    def _load_persisted(self):
+        """Restore sessions written by an earlier process; monotonic clocks are per-boot."""
+        if self.sessions_path is None:
+            return
+        try:
+            payload = json.loads(self.sessions_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return
+        entries = payload.get("sessions") if isinstance(payload, dict) else None
+        if not isinstance(entries, list):
+            return
+        now = time.monotonic()
+        restored = {}
+        for item in entries:
+            if not isinstance(item, dict):
+                continue
+            key = item.get("key")
+            remaining = item.get("expires_in")
+            data = item.get("identity")
+            if (not isinstance(key, str) or not re.fullmatch(r"[A-Za-z0-9_-]{32,128}", key)
+                    or not isinstance(remaining, (int, float))
+                    or not 0 < remaining <= self.ttl_seconds
+                    or not isinstance(data, dict)):
+                continue
+            user_id = _identifier(data.get("user_id"))
+            org_id = _identifier(data.get("org_id"))
+            account_name = _identifier(data.get("account_name"))
+            credential = _credential(data.get("credential"))
+            if (not user_id or not org_id or not credential
+                    or any(credential in value for value in (user_id, org_id, account_name))):
+                continue
+            restored[key] = (now + float(remaining), WorkbenchIdentity(user_id, org_id, account_name, credential))
+        with self._lock:
+            self._sessions.update(restored)
+
+    def _persist(self):
+        if self.sessions_path is None:
+            return
+        now = time.monotonic()
+        with self._lock:
+            entries = [
+                {
+                    "key": key,
+                    "expires_in": round(expiry - now, 3),
+                    "identity": {
+                        "user_id": identity.user_id,
+                        "org_id": identity.org_id,
+                        "account_name": identity.account_name,
+                        "credential": identity.credential,
+                    },
+                }
+                for key, (expiry, identity) in self._sessions.items()
+                if expiry > now
+            ]
+        payload = {"version": 1, "saved_at": time.time(), "sessions": entries}
+        temporary = self.sessions_path.with_name(self.sessions_path.name + ".tmp")
+        try:
+            self.sessions_path.parent.mkdir(parents=True, exist_ok=True)
+            temporary.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+            os.chmod(temporary, 0o600)
+            os.replace(temporary, self.sessions_path)
+        except OSError:
+            try:
+                temporary.unlink()
+            except OSError:
+                pass
+
+    def restore(self):
+        """Return the newest still-valid session so a lost browser cookie can resume."""
+        if self.sessions_path is None:
+            return None
+        now = time.monotonic()
+        with self._lock:
+            self._sessions = {token: entry for token, entry in self._sessions.items() if entry[0] > now}
+            if not self._sessions:
+                return None
+            key = max(self._sessions, key=lambda token: self._sessions[token][0])
+            return key, self._sessions[key][1]
+
+    def remaining_ttl(self, key):
+        with self._lock:
+            entry = self._sessions.get(key)
+        if not entry:
+            return 0
+        return max(1, math.ceil(entry[0] - time.monotonic()))
 
     def begin_password_login(self):
         challenge_id = secrets.token_urlsafe(32)
@@ -372,12 +467,16 @@ class WorkbenchAuthorization:
             entry = self._sessions.get(key)
             if entry and entry[0] > time.monotonic():
                 return entry[1]
-            self._sessions.pop(key, None)
+            removed = self._sessions.pop(key, None)
+        if removed:
+            self._persist()
         return None
 
     def discard(self, key):
         with self._lock:
-            self._sessions.pop(key, None)
+            removed = self._sessions.pop(key, None)
+        if removed:
+            self._persist()
 
 
 def rsa_pkcs1_encrypt(value, modulus_hex, exponent_hex):

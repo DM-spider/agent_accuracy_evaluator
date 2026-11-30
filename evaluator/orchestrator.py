@@ -17,6 +17,7 @@ from evaluator.models import (
     AgentAnswer,
     CaseContract,
     CaseResult,
+    EvaluationVerdict,
     LlmEvaluationArtifact,
     RunContext,
     RunStatus,
@@ -24,8 +25,9 @@ from evaluator.models import (
     SqlSnapshot,
 )
 from evaluator.repository import Repository
+from evaluator.report_evaluation import check, clarification_reply, evaluate_report, report_dates
 from evaluator.run_context import params_for_resolver, template_params, ym_shift
-from evaluator.scorer import result_from_llm_evaluation, score_case, score_run
+from evaluator.scorer import VERDICT_TO_STATUS, result_from_llm_evaluation, score_case, score_run
 from evaluator.sql_executor import SqlExecutor
 from evaluator.watermark import capture_watermark, tables_in_sql, watermark_changed
 
@@ -179,9 +181,13 @@ class Orchestrator:
                         prog["current_index"] = turn
                         prog["current_question"] = contract.question
                     if self.session_blocked:
-                        result = score_case(contract, not_scored_reason="NOT_SENT_SESSION_BLOCKED")
-                        result.turn_index = turn
-                        self.repo.save_case(run_context.run_id, result)
+                        if contract.report_spec:
+                            result = self._skip_report(run_context, contract, turn, "REPORT_REQUEST_FAILED",
+                                                       "会话状态待确认，本题未发送。")
+                        else:
+                            result = score_case(contract, not_scored_reason="NOT_SENT_SESSION_BLOCKED")
+                            result.turn_index = turn
+                            self.repo.save_case(run_context.run_id, result)
                     else:
                         result = self._run_one(run_context, contract, turn)
                         if result.completion_status not in {"completed", "not_sent"}:
@@ -317,6 +323,8 @@ class Orchestrator:
         return apply_reconciliation(contract, validate_numeric_differences(contract, artifact), reconciliation, answer_text=answer_text), False
 
     def _run_one(self, run_context: RunContext, contract: CaseContract, turn: int = 0) -> CaseResult:
+        if contract.report_spec:
+            return self._run_report(run_context, contract, turn)
         logs: Dict[str, Any] = {"retries": 0, "exceptions": []}
         if not contract.numeric_evaluable:
             result = score_case(contract, not_scored_reason="NON_NUMERIC")
@@ -423,7 +431,62 @@ class Orchestrator:
         result = result_from_llm_evaluation(contract, artifact)
         return self._save_result(run_context, result, agent_answer, sql_snapshot, logs, alignment, turn)
 
-    def _save_result(self, run_context, result, agent_answer, sql_snapshot, logs, alignment, turn):
+    def _skip_report(self, run_context, contract, turn, issue, reason):
+        spec = contract.report_spec
+        keys = list(spec.checks)
+        if spec.delivery != "inline":
+            keys.append("delivery")
+        if spec.source_case_id:
+            keys.append("reuse")
+        evaluation = {
+            "overall_verdict": "UNEVALUABLE", "summary": reason, "primary_issue_code": issue,
+            "issue_codes": [issue], "expected_period": report_dates(run_context, spec.period), "artifacts": [],
+            "dimensions": {key: check("UNKNOWN", reason) for key in keys},
+        }
+        if spec.scope:
+            evaluation["expected_scope"] = spec.scope
+        return self._save_report(run_context, contract, turn, None, evaluation)
+
+    def _run_report(self, run_context, contract, turn):
+        spec = contract.report_spec
+        source = ""
+        if spec.source_case_id:
+            prior = self.repo.load_case_detail(run_context.run_id, spec.source_case_id) or {}
+            prior_evaluation = prior.get("report_evaluation") or {}
+            prior_answer = prior.get("agent_answer") or {}
+            source = prior_answer.get("text") or ""
+            if prior_evaluation.get("body_file"):
+                raw = (prior_answer.get("raw") or {}).get("response") or {}
+                source = next((item.get("content") for item in raw.get("report_artifacts", [])
+                               if item.get("name") == prior_evaluation["body_file"] and item.get("content")), "")
+            if (not source or (prior.get("result") or {}).get("completion_status") != "completed"
+                    or ((prior_evaluation.get("dimensions") or {}).get("body") or {}).get("status") != "MATCH"):
+                return self._skip_report(run_context, contract, turn, "REPORT_SOURCE_UNAVAILABLE",
+                                         "前置专项尚无经核验的正文，本题未发送。")
+        answer = self.agent_client.ask(contract, run_context)
+        evaluation, clarification = evaluate_report(self.llm_evaluator, contract, run_context, answer, source)
+        if clarification and evaluation["dimensions"]["body"]["status"] != "MATCH":
+            reply = clarification_reply(clarification, spec, run_context, answer.text)
+            if reply:
+                first_answer = answer
+                followup = contract.model_copy(update={"question": reply})
+                answer = self.agent_client.ask(followup, run_context)
+                evaluation, _ = evaluate_report(
+                    self.llm_evaluator, contract, run_context, answer, source,
+                    first_answer=first_answer, resolve_clarification=False,
+                )
+                evaluation["clarification"] = {"asked": first_answer.text, "reply": reply}
+        return self._save_report(run_context, contract, turn, answer, evaluation)
+
+    def _save_report(self, run_context, contract, turn, answer, evaluation):
+        verdict = EvaluationVerdict(evaluation["overall_verdict"])
+        result = CaseResult(case_id=contract.case_id, question=contract.question, scene_big=contract.scene_big,
+                            result_type=contract.result_type, numeric_evaluable=False, status=VERDICT_TO_STATUS[verdict],
+                            primary_failure=evaluation["primary_issue_code"], error_types=evaluation["issue_codes"])
+        logs = {"agent_error": answer.error} if answer and answer.error else {}
+        return self._save_result(run_context, result, answer, None, logs, {}, turn, report_evaluation=evaluation)
+
+    def _save_result(self, run_context, result, agent_answer, sql_snapshot, logs, alignment, turn, report_evaluation=None):
         result.agent_latency_ms = agent_answer.latency_ms if agent_answer else 0
         result.sql_latency_ms = sql_snapshot.latency_ms if sql_snapshot else 0
         result.retries = agent_answer.retries if agent_answer else 0
@@ -446,5 +509,6 @@ class Orchestrator:
             sql_payload=sql_snapshot.model_dump(mode="json") if sql_snapshot else None,
             logs=logs,
             process_payload=process_payload,
+            report_evaluation=report_evaluation,
         )
         return result

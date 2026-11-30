@@ -64,10 +64,18 @@ prompt_version = "v1"
 [platform]
 # 首页登录被授权的业务平台账号。账号密码只通过本次登录请求使用，不写入配置。
 enabled = true
-read_timeout_seconds = 180
+# 登录成功后把业务平台会话凭证保存到 runtime/workbench_login.json（权限 600），
+# 服务重启或浏览器丢失测评 Cookie 后可自动恢复，直到平台会话过期。
+# 该文件含业务平台会话凭证，请勿分享；设为 false 则只保存在进程内存。
+persist_login = true
+# 登录态保留时长（小时）。平台会话若更早过期，发问时会提示重新登录。
+login_ttl_hours = 8
+read_timeout_seconds = 1800
 # 等响应头的独立上限：平台连第一行响应都不回时，不要用读超时干等。
 headers_timeout_seconds = 60
-total_timeout_seconds = 600
+total_timeout_seconds = 1800
+# 单题最多等待 30 分钟；报告输出可能超过普通问数，设置 64 MB 流式正文保护上限。
+max_stream_bytes = 64000000
 # 平台明确返回 response.failed 等终态失败时重发整轮，两次尝试之间等这么多秒。
 # 断流（没收到 response.completed）不重发：那轮可能仍在服务端执行。
 retries = 2

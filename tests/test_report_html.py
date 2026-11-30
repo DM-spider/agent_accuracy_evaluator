@@ -71,13 +71,33 @@ def test_manual_override_preserves_auto_evidence_and_all_cases(tmp_path):
     assert "人工调整：不合格 → 合格" in html
     assert "业务已复核" in html
     assert "以下维度和差异保留自动评估记录" in html
-    assert html.count("data-case-row data-verdict") == 3
+    assert "data-case-row" not in html
+    assert 'class="case-list"' not in html
     assert html.count("data-case-detail>") == 3
     assert html.count("-784,379") == 3
     assert "产销差专题" in html and "漏损率专题" in html
 
 
-def test_export_includes_process_summary_and_safe_timeline(tmp_path, monkeypatch):
+def test_export_removes_duplicates_and_orders_cases_by_evaluation_sequence(tmp_path):
+    first = entry("CX-3")
+    first["result"]["turn_index"] = 3
+    second = entry("CX-1")
+    second["result"]["turn_index"] = 1
+    third = entry("CX-2")
+    third["result"]["turn_index"] = 2
+    html = build_report(ReportRepo(tmp_path, [first, second, third]), "r", [])
+
+    assert "执行过程摘要" not in html
+    assert "建议的核对与复测事项" not in html
+    assert "问题清单与核验证据" not in html
+    assert "data-case-row" not in html
+    assert 'class="case-list"' not in html
+    assert html.count("2026 年的供水量？") == 3  # 题干只在折叠标题出现一次。
+    case_ids = re.findall(r'<span class="case-id">([^<]+)</span>', html)
+    assert case_ids == ["CX-1", "CX-2", "CX-3"]
+
+
+def test_export_includes_safe_process_timeline(tmp_path, monkeypatch):
     timeout_step = {
         "type": "shell", "t_ms": 500, "latency_ms": 9200, "status": "timeout",
         "command": "PRIVATE_COMMAND", "params": {"authorization": "PRIVATE_PARAMETER"},
@@ -102,9 +122,9 @@ def test_export_includes_process_summary_and_safe_timeline(tmp_path, monkeypatch
     export_html(ReportRepo(tmp_path, [normal, timeout, entry("CX-3")]), "r", destination)
     html = destination.read_text(encoding="utf-8")
 
-    assert "已记录过程 2 / 3 题 · 发现过程问题 1 题" in html
-    assert '<a href="#process-0">CX-2</a>' in html
-    assert 'id="process-0"><h3>执行过程</h3>' in html
+    assert "执行过程摘要" not in html
+    assert 'id="process-overview"' not in html
+    assert 'id="process-1"><h3>执行过程</h3>' in html
     assert "1 次调用超时（第 1 次调用）" in html
     assert "0.22 秒" in html and "0.50 秒" in html and "9.20 秒" in html and "9.70 秒" in html
     assert "未发现明显过程问题" in html

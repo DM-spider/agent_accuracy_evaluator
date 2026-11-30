@@ -4,6 +4,7 @@ from __future__ import annotations
 from typing import Any, Dict, Optional
 
 from evaluator.models import DimensionStatus, REQUIRED_DIMENSIONS
+from evaluator.report_evaluation import ISSUES as REPORT_ISSUES
 
 QUALIFIED = "QUALIFIED"
 PARTIAL = "PARTIAL"
@@ -14,6 +15,7 @@ OVERRIDE_VERDICTS = {QUALIFIED, PARTIAL, UNQUALIFIED, UNEVALUABLE}
 DEFAULT_THRESHOLD = 1.0
 
 ISSUE_LABELS = {
+    **REPORT_ISSUES,
     "PERIOD_MISMATCH": "期间不一致",
     "SCOPE_MISMATCH": "范围不一致",
     "GRAIN_MISMATCH": "粒度不一致",
@@ -88,7 +90,7 @@ def normalize_manual_verdict(value: Any) -> Optional[str]:
 
 
 def case_judgment(evaluation: Any, manual_verdict: Any = None) -> Dict[str, Any]:
-    """自动结论直接来自保存的 LLM 评估；人工平反优先。"""
+    """读取已保存的自动评估，人工平反优先。"""
     data = _evaluation_data(evaluation)
     manual = normalize_manual_verdict(manual_verdict)
     if not data:
@@ -133,7 +135,7 @@ def case_judgment(evaluation: Any, manual_verdict: Any = None) -> Dict[str, Any]
         "dimensions": dimensions,
         "differences_count": differences_count,
         "has_evaluation": has_evaluation,
-        "auto_source": "llm" if has_evaluation else "none",
+        "auto_source": ("report" if "expected_period" in data else "llm") if has_evaluation else "none",
         "consistency": None,
         "threshold": None,
         "grain_mismatch": ((dimensions.get("grain") or {}).get("status") == DimensionStatus.MISMATCH.value),
@@ -165,14 +167,15 @@ def dimension_counts(judgments) -> Dict[str, Dict[str, Any]]:
 
 
 def headline_from_metrics(metrics: Dict[str, Any]) -> Dict[str, Any]:
+    quality = metrics.get("report") or metrics.get("numeric") or {}
     return {
         "pass_rate": (metrics.get("final") or {}).get("pass_rate"),
-        "accuracy": (metrics.get("numeric") or {}).get("accuracy"),
+        "accuracy": quality.get("accuracy"),
         "assessability": (metrics.get("assessability") or {}).get("rate"),
         "threshold": metrics.get("threshold"),
         "generated_questions": (metrics.get("final") or {}).get("generated_questions"),
-        "qualified_questions": (metrics.get("numeric") or {}).get("qualified_questions"),
-        "partial_questions": (metrics.get("numeric") or {}).get("partial_questions"),
+        "qualified_questions": quality.get("qualified_questions"),
+        "partial_questions": quality.get("partial_questions"),
         "evaluable_questions": (metrics.get("assessability") or {}).get("evaluable_questions"),
         "total_questions": metrics.get("total_questions"),
     }

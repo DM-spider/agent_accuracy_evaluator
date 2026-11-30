@@ -51,6 +51,8 @@ const issueTypeLabels = {
   MISSING_FIELD: "漏指标", MISSING_ROW: "漏行", WRONG_VALUE: "错值", UNIT_MISMATCH: "单位不一致",
   CALIBER_MISMATCH: "口径不一致", CONTRADICTORY_TEXT: "回答自相矛盾", INSUFFICIENT_EVIDENCE: "证据不足",
   LLM_CALL_FAILED: "评估调用失败", LLM_RESPONSE_INVALID: "评估返回非法", LLM_INPUT_TOO_LARGE: "证据超出上限",
+  REPORT_REQUIREMENTS_FAILED: "报告要求未满足", REPORT_EVIDENCE_INSUFFICIENT: "报告证据不足",
+  REPORT_SOURCE_UNAVAILABLE: "前置专项结果不可用", REPORT_REQUEST_FAILED: "报告请求未完成",
   NO_LLM_EVALUATION: "尚无评估"
 };
 
@@ -363,7 +365,7 @@ function paintPlatformStatus() {
   const pendingSessions = platformPendingSessions(platform);
   let sessionLabel = "请先新建测试会话";
   if (selected) {
-    const stateLabel = blocked ? "状态待确认" : selected.awaiting_first_question ? "个人空间任务已创建，待首问" : "会话就绪";
+    const stateLabel = blocked ? "状态待确认" : selected.awaiting_first_question ? "任务已创建，待首问" : "会话就绪";
     sessionLabel = `${platformSessionLabel(selected.ref)} · ${stateLabel}`;
   }
   if (active) sessionLabel = "测试会话创建中或测评运行中";
@@ -630,6 +632,39 @@ function applyCreateRunUi() {
   document.getElementById("anchor").value = "";
   document.getElementById("custom-ids").hidden = scope.value !== "custom";
   document.getElementById("adhoc-questions").hidden = scope.value !== "adhoc";
+  document.getElementById("report-questions").hidden = scope.value !== "report";
+  if (scope.value === "report") loadReportOptions().catch(error => {
+    document.getElementById("start-error").textContent = error.message;
+  });
+}
+
+let reportOptionsRequest;
+function loadReportOptions() {
+  if (!reportOptionsRequest) {
+    reportOptionsRequest = api("/api/report-cases").then(({cases}) => {
+      const container = document.getElementById("report-case-options");
+      container.replaceChildren(...cases.map(item => {
+        const label = document.createElement("label");
+        const input = document.createElement("input");
+        input.type = "checkbox";
+        input.value = item.case_id;
+        input.checked = true;
+        label.append(input, document.createTextNode(item.question));
+        return label;
+      }));
+      const controls = document.getElementById("report-selection");
+      controls.hidden = false;
+      controls.querySelectorAll("[data-report-select]").forEach(button => {
+        button.onclick = () => container.querySelectorAll("input").forEach(input => {
+          input.checked = button.dataset.reportSelect === "all";
+        });
+      });
+    }).catch(error => {
+      reportOptionsRequest = null;
+      throw error;
+    });
+  }
+  return reportOptionsRequest;
 }
 
 function adhocQuestionList() {
@@ -646,7 +681,12 @@ async function startRun() {
   const scope = document.getElementById("scope").value;
   const agentName = document.getElementById("agent-name").value || "water-loss-agent";
   let body;
-  if (scope === "adhoc") {
+  if (scope === "report") {
+    await loadReportOptions();
+    const reportCaseIds = [...document.querySelectorAll("#report-case-options input:checked")].map(input => input.value);
+    if (!reportCaseIds.length) throw new Error("请至少选择一道报告评测题");
+    body = {report_case_ids: reportCaseIds, agent_name: agentName};
+  } else if (scope === "adhoc") {
     const questions = adhocQuestionList();
     if (!questions.length) throw new Error("请至少输入一道题");
     body = { numeric_only: true, adhoc_questions: questions, anchor_time: null, agent_name: agentName };
@@ -690,7 +730,9 @@ function renderDiagnostics(metrics) {
   const order = ["period", "scope", "grain", "field_coverage", "row_coverage", "numeric_accuracy", "unit_caliber"];
   const strip = document.getElementById("dimension-metrics");
   if (strip) {
-    strip.innerHTML = order.map(key => {
+    strip.innerHTML = metrics.report ? metrics.report.checks.map(item =>
+      `<span class="dim-metric"><strong>${escapeHtml(item.label)}</strong><span>通过 ${item.passed} · 未满足 ${item.failed} · 待核验 ${item.unknown}</span></span>`
+    ).join("") || "等待报告评测结果" : order.map(key => {
       const item = dimensions[key] || {};
       const label = (item.label || dimensionLabels[key] || key).replace("一致率", "").replace("完整率", "");
       return `<span class="dim-metric" title="${escapeHtml(item.label || key)} · 可评估 ${item.evaluable || 0} 题"><strong>${escapeHtml(label)}</strong><span>${item.rate === null || item.rate === undefined ? "—" : pct(item.rate)}</span></span>`;
@@ -712,17 +754,18 @@ async function renderRun() {
     const s = run.summary || {};
     const e = run.evaluation_metrics || {};
     const final = e.final || {};
-    const numeric = e.numeric || {};
+    const quality = e.report || e.numeric || {};
     const assessability = e.assessability || {};
     const progress = (run.status === "RUNNING" || run.status === "PENDING") ? await api(`/api/runs/${runId}/progress`) : {};
     const runStatus = {RUNNING: "运行中", PENDING: "等待中", COMPLETED: "已完成", FAILED: "运行失败", INTERRUPTED: "已中断"}[run.status] || run.status;
     const sessionName = run.platform_session?.name;
+    document.getElementById("run-title").textContent = e.report ? "智能体输出报告评测" : "评估指标";
     document.getElementById("run-meta").textContent =
       `${run.run_id} · ${runStatus}${sessionName ? ` · ${sessionName}` : ""} · 基准时间 ${localTime(s.anchor_time || run.anchor_time)}${s.watermark_stable === false ? " · 数据水位发生变化" : ""}`;
     renderRunProgress(progress, run.status);
     document.getElementById("metric-cards").innerHTML = [
-      ["题目通过率", metricValue(final.pass_rate, "暂无题目"), `${final.generated_questions || 0} / ${e.total_questions || 0} 道题智能体已生成结果`],
-      ["准确率", metricValue(numeric.accuracy), `${numeric.qualified_questions || 0} / ${numeric.evaluable_questions || 0} 道可评估题合格（部分作答不计）`],
+      [e.report ? "请求完成率" : "题目通过率", metricValue(final.pass_rate, "暂无题目"), `${final.generated_questions || 0} / ${e.total_questions || 0} 道题${e.report ? "已完整响应" : "智能体已生成结果"}`],
+      [e.report ? "报告合格率" : "准确率", metricValue(quality.accuracy), `${quality.qualified_questions || 0} / ${quality.evaluable_questions || 0} 道可评估题合格（部分作答不计）`],
       ["可评估率", metricValue(assessability.rate), `${assessability.evaluable_questions || 0} / ${e.total_questions || 0} 道题可自动比对或已人工平反`],
     ].map((row, i) => `<div class="card stat primary-metric metric-${i}"><div class="label">${row[0]}</div><div class="value">${row[1]}</div><div class="hint">${row[2]}</div></div>`).join("");
     const statuses = final.statuses || {};
@@ -904,7 +947,7 @@ async function renderCaseTable(runId) {
       const question = c.question || "";
       const issue = issueTypeLabels[c.primary_issue_code] || c.reason_label || "—";
       const agentMs = (c.agent_timings || {}).completed_ms ?? (c.agent_timings || {}).transport_total_ms ?? c.agent_latency_ms;
-      const timing = `智能体 ${compactDuration(agentMs)} · SQL ${compactDuration(c.sql_latency_ms)}`;
+      const timing = `智能体 ${compactDuration(agentMs)}` + (c.result_type === "report" ? "" : ` · SQL ${compactDuration(c.sql_latency_ms)}`);
       return `<tr class="clickable" data-id="${c.case_id}"><td>${escapeHtml(c.case_id)}</td><td>${resultCell(c)}</td><td>${escapeHtml(issue)}</td><td title="${escapeHtml(question)}">${escapeHtml(question)}</td><td title="${escapeHtml(timing)}">${escapeHtml(timing)}</td><td title="${escapeHtml(note)}">${escapeHtml(note)}</td></tr>`;
     }).join("")
   }</tbody></table>`;
@@ -1051,6 +1094,16 @@ function renderAnnotationPanel(runId, caseId, judgment, rows) {
   };
 }
 
+function reportCheckTable(evaluation, labels) {
+  const rows = Object.entries(evaluation.dimensions || {}).map(([key, item]) => {
+    const status = {MATCH: "通过", MISMATCH: "未满足", UNKNOWN: "待核验"}[item.status] || "待核验";
+    return `<tr><td>${escapeHtml(labels[key] || key)}</td><td>${status}</td><td>${escapeHtml(item.reason || "—")}${item.evidence ? `<p>${escapeHtml(item.evidence)}</p>` : ""}</td></tr>`;
+  });
+  return rows.length
+    ? `<h3>逐项核验</h3><table><thead><tr><th scope="col">检查项</th><th scope="col">状态</th><th scope="col">依据</th></tr></thead><tbody>${rows.join("")}</tbody></table>`
+    : "<p>尚无报告评测记录。</p>";
+}
+
 async function renderCase() {
   const runId = runIdFromPath();
   const caseId = caseIdFromPath();
@@ -1065,6 +1118,7 @@ async function renderCase() {
   document.getElementById("case-kicker").textContent = `${caseId} · ${result.scene_big || ""} · ${result.result_type || ""}${failureNote ? ` · ${failureNote}` : ""}`;
   document.getElementById("case-title").textContent = caseId;
   const judgment = detail.judgment || {};
+  const isReport = Boolean(detail.contract?.report_spec);
   let caseAnnotations = await loadCaseAnnotations(runId, caseId);
   document.getElementById("case-question").textContent = result.question || (detail.contract || {}).question || "";
   const agent = (detail.agent_answer || {}).text || "";
@@ -1073,11 +1127,36 @@ async function renderCase() {
   const supplemental = usableRechecks.length > 0;
   const sql = usableRechecks[usableRechecks.length - 1] || detail.sql_snapshot || rechecks[rechecks.length - 1] || {};
   document.getElementById("agent-result").innerHTML = agent ? mdTables(agent) : "<em>无回答</em>";
-  document.getElementById("sql-result").innerHTML = sqlTable(sql, true);
+  const evidencePane = document.getElementById("sql-result");
+  const diffPane = document.getElementById("tab-diff");
+  if (isReport) {
+    const evaluation = detail.report_evaluation || {};
+    const evidence = document.getElementById("evidence");
+    evidence.dataset.evaluation = "report";
+    if (!agent && evaluation.artifacts?.length) {
+      evidence.dataset.fileOnly = "";
+      document.getElementById("agent-result").closest(".pane").hidden = true;
+    }
+    evidencePane.closest(".pane").querySelector("header strong").textContent = "报告证据";
+    const files = (evaluation.artifacts || []).map(file =>
+      `<li>${escapeHtml(file.name)} · ${file.content_observed ? "已采集正文" : "待人工打开文件核验"}</li>`).join("");
+    const fileBody = detail.agent_answer?.raw?.response?.report_artifacts?.find(item => item.name === evaluation.body_file)?.content;
+    evidencePane.innerHTML = `<p>期望期间 ${escapeHtml(evaluation.expected_period || "待核验")}</p>
+      ${evaluation.expected_scope ? `<p>期望组织 ${escapeHtml(evaluation.expected_scope)}</p>` : ""}
+      ${files ? `<ul>${files}</ul>` : "<p>本轮未观察到结构化文件记录。</p>"}
+      ${fileBody ? `<details><summary>查看已采集的文件正文</summary><pre class="payload-code">${escapeHtml(fileBody)}</pre></details>` : ""}
+      ${detail.report_workbench_url ? `<p><a href="${escapeHtml(detail.report_workbench_url)}" target="_blank" rel="noopener">在工作台核验产物</a></p>` : ""}
+      ${evaluation.clarification ? `<h3>追问与补充</h3><p>${escapeHtml(evaluation.clarification.asked)}</p><p>${escapeHtml(evaluation.clarification.reply)}</p>` : ""}`;
+    document.querySelector('[data-tab="sql"]').hidden = true;
+    document.querySelector('[data-tab="diff"]').textContent = "报告核验";
+    diffPane.innerHTML = `<p>${escapeHtml(judgment.summary || "")}</p>` + reportCheckTable(evaluation, detail.report_check_labels || {});
+  } else {
+    evidencePane.innerHTML = sqlTable(sql, true);
+    diffPane.innerHTML = renderLlmDiff(detail.llm_evaluation, judgment);
+    bindLlmDiff(diffPane);
+  }
   const queryParams = Object.fromEntries(Object.entries(sql.params || alignment.sql_params || alignment.requested_params || {}).filter(([key]) => !key.startsWith("__text_")));
   const sqlNotice = supplemental ? `事后补查参考结果 · ${localTime(sql.finished_at)}（北京时间） · 不修改原评分` : alignment.query_purpose === "requested_context_reference" ? "按原请求期间查询，尚未与回答期间对齐，不参与评分" : "";
-  document.getElementById("tab-diff").innerHTML = renderLlmDiff(detail.llm_evaluation, judgment);
-  bindLlmDiff(document.getElementById("tab-diff"));
   const raw = (detail.agent_answer || {}).raw || {};
   const req = raw.request || {};
   const resp = raw.response || {};
@@ -1087,42 +1166,44 @@ async function renderCase() {
       <section><h3>原始请求</h3><pre class="payload-code">${escapeHtml(JSON.stringify(req, null, 2) || "无请求报文")}</pre></section>
       <section><h3>原始返回</h3><pre class="payload-code">${escapeHtml(JSON.stringify(resp, null, 2) || "无返回报文")}</pre></section>
     </div>`;
-  document.getElementById("tab-sql").innerHTML = `<h3>查询摘要</h3>
-    <div class="query-summary">${[["来源", supplemental ? "事后补查" : "原批次查询"], ["状态", sql.error ? "查询失败" : sql.columns ? "查询完成" : "未执行"], ["耗时", sql.columns ? duration(sql.latency_ms) : "未记录"], ["结果", `${(sql.rows || []).length} 行${sql.truncated ? "（已截断）" : ""}`]].map(([key, value]) => `<span>${escapeHtml(key)}：${escapeHtml(value)}</span>`).join("")}</div>
-    ${sqlNotice ? `<p>${escapeHtml(sqlNotice)}</p>` : ""}${renderSqlPanel(sql, detail.contract || {})}`;
-  const parameterInputs = Object.entries(queryParams).map(([key, value]) => `<label><span>${escapeHtml(key)}</span><input class="sql-param-input" data-param-key="${escapeHtml(key)}" data-param-type="${typeof value}" value="${escapeHtml(value)}" autocomplete="off"></label>`).join("");
-  const recheckSql = sql.executed_sql || sql.sql_template || (detail.contract || {}).sql_template || "";
-  document.getElementById("tab-sql").insertAdjacentHTML("beforeend", `
-    <section class="sql-recheck-section"><h3>只读补查</h3><p class="kicker">可修改绑定参数；SQL 模板保持只读。补查结果不覆盖原快照和评分。</p>
-    <div class="sql-param-editor">${parameterInputs || "<span class='kicker'>当前 SQL 无绑定参数</span>"}</div>
-    <textarea id="sql-recheck-query" class="sql-query-textbox" rows="9" readonly aria-label="完整 SQL 查询" spellcheck="false">${escapeHtml(recheckSql || "暂无可查询 SQL")}</textarea>
-    <button id="sql-recheck-submit" class="btn" ${recheckSql ? "" : "disabled"}>查询 SQL</button><p id="sql-recheck-status" role="status"></p>
-    </section><h3>补查记录 · ${rechecks.length}</h3>
-    ${rechecks.slice().reverse().map(s => `<details class="recheck-record"><summary>${escapeHtml(localTime(s.finished_at))}（北京时间） · ${s.error ? "失败" : `${s.row_count} 行`} · ${duration(s.latency_ms)}</summary><p>${escapeHtml(s.note)}</p>${infoRows(Object.entries(s.params || {}))}${sqlTable(s)}</details>`).join("")}`);
-  document.getElementById("sql-recheck-submit").onclick = async () => {
-    const button = document.getElementById("sql-recheck-submit");
-    const status = document.getElementById("sql-recheck-status");
-    button.disabled = true;
-    try {
-      const params = {};
-      document.querySelectorAll("#tab-sql .sql-param-input").forEach(input => {
-        const rawValue = input.value.trim();
-        if (input.dataset.paramType === "number") {
-          const value = Number(rawValue);
-          if (!rawValue || !Number.isFinite(value)) throw new Error(`参数 ${input.dataset.paramKey} 必须是有效数值`);
-          params[input.dataset.paramKey] = value;
-        } else {
-          params[input.dataset.paramKey] = rawValue;
-        }
-      });
-      status.textContent = "数据库查询中";
-      const snapshot = await api(`/api/runs/${runId}/cases/${caseId}/sql-recheck`, {method: "POST", body: JSON.stringify({params})});
-      status.textContent = snapshot.error ? `查询失败：${snapshot.error}` : `已补查 ${snapshot.row_count} 行，耗时 ${snapshot.latency_ms} ms`;
-      if (snapshot.executed_sql) document.getElementById("sql-recheck-query").value = snapshot.executed_sql;
-      status.insertAdjacentHTML("afterend", `<div><pre>${escapeHtml(JSON.stringify(snapshot.params))}</pre>${sqlTable(snapshot)}</div>`);
-    } catch (error) { status.textContent = error.message; }
-    finally { button.disabled = false; }
-  };
+  if (!isReport) {
+    document.getElementById("tab-sql").innerHTML = `<h3>查询摘要</h3>
+      <div class="query-summary">${[["来源", supplemental ? "事后补查" : "原批次查询"], ["状态", sql.error ? "查询失败" : sql.columns ? "查询完成" : "未执行"], ["耗时", sql.columns ? duration(sql.latency_ms) : "未记录"], ["结果", `${(sql.rows || []).length} 行${sql.truncated ? "（已截断）" : ""}`]].map(([key, value]) => `<span>${escapeHtml(key)}：${escapeHtml(value)}</span>`).join("")}</div>
+      ${sqlNotice ? `<p>${escapeHtml(sqlNotice)}</p>` : ""}${renderSqlPanel(sql, detail.contract || {})}`;
+    const parameterInputs = Object.entries(queryParams).map(([key, value]) => `<label><span>${escapeHtml(key)}</span><input class="sql-param-input" data-param-key="${escapeHtml(key)}" data-param-type="${typeof value}" value="${escapeHtml(value)}" autocomplete="off"></label>`).join("");
+    const recheckSql = sql.executed_sql || sql.sql_template || (detail.contract || {}).sql_template || "";
+    document.getElementById("tab-sql").insertAdjacentHTML("beforeend", `
+      <section class="sql-recheck-section"><h3>只读补查</h3><p class="kicker">可修改绑定参数；SQL 模板保持只读。补查结果不覆盖原快照和评分。</p>
+      <div class="sql-param-editor">${parameterInputs || "<span class='kicker'>当前 SQL 无绑定参数</span>"}</div>
+      <textarea id="sql-recheck-query" class="sql-query-textbox" rows="9" readonly aria-label="完整 SQL 查询" spellcheck="false">${escapeHtml(recheckSql || "暂无可查询 SQL")}</textarea>
+      <button id="sql-recheck-submit" class="btn" ${recheckSql ? "" : "disabled"}>查询 SQL</button><p id="sql-recheck-status" role="status"></p>
+      </section><h3>补查记录 · ${rechecks.length}</h3>
+      ${rechecks.slice().reverse().map(s => `<details class="recheck-record"><summary>${escapeHtml(localTime(s.finished_at))}（北京时间） · ${s.error ? "失败" : `${s.row_count} 行`} · ${duration(s.latency_ms)}</summary><p>${escapeHtml(s.note)}</p>${infoRows(Object.entries(s.params || {}))}${sqlTable(s)}</details>`).join("")}`);
+    document.getElementById("sql-recheck-submit").onclick = async () => {
+      const button = document.getElementById("sql-recheck-submit");
+      const status = document.getElementById("sql-recheck-status");
+      button.disabled = true;
+      try {
+        const params = {};
+        document.querySelectorAll("#tab-sql .sql-param-input").forEach(input => {
+          const rawValue = input.value.trim();
+          if (input.dataset.paramType === "number") {
+            const value = Number(rawValue);
+            if (!rawValue || !Number.isFinite(value)) throw new Error(`参数 ${input.dataset.paramKey} 必须是有效数值`);
+            params[input.dataset.paramKey] = value;
+          } else {
+            params[input.dataset.paramKey] = rawValue;
+          }
+        });
+        status.textContent = "数据库查询中";
+        const snapshot = await api(`/api/runs/${runId}/cases/${caseId}/sql-recheck`, {method: "POST", body: JSON.stringify({params})});
+        status.textContent = snapshot.error ? `查询失败：${snapshot.error}` : `已补查 ${snapshot.row_count} 行，耗时 ${snapshot.latency_ms} ms`;
+        if (snapshot.executed_sql) document.getElementById("sql-recheck-query").value = snapshot.executed_sql;
+        status.insertAdjacentHTML("afterend", `<div><pre>${escapeHtml(JSON.stringify(snapshot.params))}</pre>${sqlTable(snapshot)}</div>`);
+      } catch (error) { status.textContent = error.message; }
+      finally { button.disabled = false; }
+    };
+  }
   const process = detail.process || null;
   const review = process ? process.review : null;
   document.getElementById("tab-logs").innerHTML = `
@@ -1133,7 +1214,7 @@ async function renderCase() {
       <div class="proc-block"><h4>3. 执行结果</h4>${executionResult(result, resp, logs)}</div>
       <div class="proc-block"><h4>4. 过程评测</h4>${processReviewPanel(review, Boolean(process), process && process.narrative)}</div>
     </section>
-    <section class="proc-part">
+    ${isReport ? "" : `<section class="proc-part">
       <h3 class="proc-part-title">二、SQL 查询与核验</h3>
       <div class="log-columns">
         <section><h3>SQL 查询</h3>${infoRows([["查询状态", sql.error ? "失败" : sql.columns ? "完成" : "未执行"], ["查询耗时", sql.columns ? duration(sql.latency_ms) : "未记录"], ["结果行数", (sql.rows || []).length], ["补查次数", rechecks.length], ["查询错误", errorText(sql.error)]])}
@@ -1141,7 +1222,7 @@ async function renderCase() {
         </section>
         <section><h3>程序复核</h3>${reconciliationRows(alignment.reconciliation)}</section>
       </div>
-    </section>`;
+    </section>`}`;
   document.querySelectorAll(".tabs button").forEach(btn => btn.addEventListener("click", () => {
     document.querySelectorAll(".tabs button").forEach(b => b.classList.remove("active"));
     document.querySelectorAll(".tab-panel").forEach(p => p.classList.remove("active"));
@@ -1205,7 +1286,7 @@ document.addEventListener("DOMContentLoaded", () => {
       const session = platformState.pending_sessions.find(item => item.ref === value);
       if (!session) return;
       const label = platformSessionLabel(session.ref);
-      const remote = session.session_id ? `会话 ${session.session_id}` : `个人空间任务 ${session.task_id}`;
+      const remote = session.session_id ? `会话 ${session.session_id}` : `任务 ${session.task_id}`;
       if (!confirm(`已在业务网页确认「${label}」（${remote}）没有执行中的任务？`)) return;
       return platformAction(() => api("/api/platform/confirm-idle", {method: "POST",
         body: JSON.stringify({confirmed_idle: true, session_ref: session.ref, run_id: session.run_id})}));

@@ -16,6 +16,7 @@ import httpx
 from evaluator.models import AgentAnswer, CaseContract, RunContext
 from evaluator.platform_session import STREAM_URL, authorization_status, platform_headers, valid_platform_id
 from evaluator.process_trace import TERMINAL_KINDS, TraceRecorder
+from evaluator.report_evaluation import artifact_records
 
 TIME_KEYS = {"period", "businessyearmonth", "yearmonth", "ym", "start_date", "end_date", "date_start", "date_end"}
 
@@ -132,16 +133,18 @@ class StreamAgentClient:
             read_timeout=float(options.get("read_timeout_seconds", 60)),
             total_timeout=float(options.get("total_timeout_seconds", 300)),
             headers_timeout=float(options.get("headers_timeout_seconds", 60)),
+            max_stream_bytes=int(options.get("max_stream_bytes", 64_000_000)),
             retries=int(options.get("retries") or 0),
             retry_backoff_seconds=float(options.get("retry_backoff_seconds") or 5),
             trust_env=bool(options.get("trust_env", False)),
         )
 
     def __init__(self, *, session_id: str, task_id: str, template_id: str, org_id: str,
-                 login_session: str, task_name: str = "leakage-skill", url: str = STREAM_URL,
+                 login_session: str, task_name: str = "", url: str = STREAM_URL,
                  origin: str = "", referer: str = "", payload: dict | None = None,
                  model_code: str = "",
                  read_timeout: float = 60, total_timeout: float = 300, headers_timeout: float = 60,
+                 max_stream_bytes: int = 64_000_000,
                  retries: int = 0,
                  retry_backoff_seconds: float = 5.0, trust_env: bool = False, transport=None,
                  on_session_created=None):
@@ -162,6 +165,8 @@ class StreamAgentClient:
         self.total_timeout = total_timeout
         # 等响应头的独立上限：平台没动静时不要用读超时干等十分钟。
         self.headers_timeout = headers_timeout
+        # 报告会输出大量过程数据和表格，30 分钟任务需要高于普通问数的数据上限。
+        self.max_stream_bytes = max(1, int(max_stream_bytes))
         # 只有平台明确回终态失败才重发；断流时服务端可能仍在跑，重发会被排队成新的一轮。
         self.retries = max(0, int(retries or 0))
         self.retry_backoff_seconds = max(0.0, float(retry_backoff_seconds or 0))
@@ -217,7 +222,9 @@ class StreamAgentClient:
                              http_status=0, completion_status="unknown")
         body = dict(self.payload)
         body.update(sessionId=self.session_id, taskId=self.task_id, templateId=self.template_id,
-                    taskName=self.task_name, message=case.question)
+                    message=case.question)
+        if self.task_name:
+            body["taskName"] = self.task_name
         if self.model_code:
             body["modelCode"] = self.model_code
         answer.request_body = body
@@ -234,6 +241,7 @@ class StreamAgentClient:
         response_id = None
         total_bytes = 0
         remote_error = {}
+        artifacts = {}
         try:
             timeouts = httpx.Timeout(self.read_timeout, read=self.headers_timeout, connect=15).as_dict()
             with httpx.Client(transport=self.transport, follow_redirects=False, trust_env=self.trust_env) as client:
@@ -266,7 +274,7 @@ class StreamAgentClient:
                             if timings["first_body_ms"] is None:
                                 timings["first_body_ms"] = elapsed()
                             total_bytes += len(chunk)
-                            if total_bytes > 4_000_000:
+                            if total_bytes > self.max_stream_bytes:
                                 raise ValueError("STREAM_SIZE_LIMIT")
                             if elapsed() > self.total_timeout * 1000:
                                 raise TimeoutError("STREAM_TOTAL_TIMEOUT")
@@ -291,7 +299,14 @@ class StreamAgentClient:
                             item = payload.get("item") or {}
                             if isinstance(item, dict) and item.get("type"):
                                 recorder.add(str(item["type"]), elapsed(), item)
-                        elif kind in TERMINAL_KINDS:
+                        if case.report_spec and kind in {"response.output_item.done", "response.completed", "response.done"}:
+                            for artifact in artifact_records(payload, self.login_session):
+                                key = (artifact["name"], artifact["format"])
+                                if key in artifacts and not artifact.get("content"):
+                                    continue
+                                if len(artifacts) < 30 or key in artifacts:
+                                    artifacts[key] = artifact
+                        if kind in TERMINAL_KINDS:
                             recorder.add(kind, elapsed(), {"type": kind})
                         incoming_session = payload.get("session_id") or payload.get("sessionId")
                         if incoming_session:
@@ -332,7 +347,7 @@ class StreamAgentClient:
                             answer.text = final_text or "\n".join(text_parts[k] for k in sorted(text_parts) if k[0] == last_index)
                             answer.completion_status = "completed"
                             timings["completed_ms"] = elapsed()
-                            if not answer.text.strip():
+                            if not answer.text.strip() and not artifacts:
                                 answer.error = "EMPTY_COMPLETED_ANSWER"
                             break
                         elif kind in {"response.failed", "response.incomplete", "response.cancelled", "error"}:
@@ -359,6 +374,7 @@ class StreamAgentClient:
                 answer.text = "\n".join(text_parts[k] for k in sorted(text_parts))
             answer.latency_ms = int(elapsed())
             timings["transport_total_ms"] = elapsed()
+            timings["received_bytes"] = total_bytes
             timings["finished_at"] = datetime.now(timezone.utc).isoformat()
             answer.timings = timings
             answer.response_body = {"answer": answer.text, "completion_status": answer.completion_status,
@@ -372,6 +388,8 @@ class StreamAgentClient:
                 answer.response_body["session_id"] = self.session_id
             if remote_error:
                 answer.response_body["remote_error"] = remote_error
+            if artifacts:
+                answer.response_body["report_artifacts"] = list(artifacts.values())
             # Defense in depth if a response echoes the login cookie.
             if self.login_session:
                 answer.text = answer.text.replace(self.login_session, "[REDACTED]")

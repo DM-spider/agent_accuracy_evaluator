@@ -150,7 +150,7 @@ class LlmEvaluator:
         return LlmEvaluationResult.model_validate(data), notes
 
     def complete_json(self, messages: List[Dict[str, str]], *, max_tokens: Optional[int] = None) -> Dict[str, Any]:
-        """通用 JSON 补全，供过程回顾等非判分用途使用；输出被截断时扩大预算重试一次。"""
+        """通用 JSON 补全，输出被截断时扩大预算重试一次。"""
         budget = int(max_tokens or self.max_output_tokens)
         for attempt in range(2):
             payload = self._request(messages, max_tokens=budget)

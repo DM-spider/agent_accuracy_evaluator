@@ -27,14 +27,14 @@ from evaluator.golden_loader import business_verified_ids, merge_golden
 from evaluator.llm_client import LlmEvaluator
 from evaluator.models import CaseContract, RunStatus, RunSummary
 from evaluator.orchestrator import Orchestrator
-from evaluator.paths import configure_paths, ensure_runtime, golden_dir, runs_dir
+from evaluator.paths import configure_paths, ensure_runtime, golden_dir, runs_dir, runtime_dir
 from evaluator.platform_session import (
     PlatformConnection,
     PlatformSessionError,
-    session_task_name,
     workbench_task_url,
 )
 from evaluator.repository import Repository
+from evaluator.report_evaluation import CHECK_LABELS, EXPORT_CASE_ID, SOURCE_CASE_ID, report_catalog
 from evaluator.run_context import build_run_context
 from evaluator.settings import db_password, load_settings
 from evaluator.sql_executor import SqlExecutor, make_pg_connector
@@ -43,6 +43,7 @@ from evaluator.verdict import case_judgment, headline_from_metrics, normalize_ma
 from evaluator.workbench_auth import (
     AUTH_COOKIE,
     AUTH_TTL,
+    PERSISTENCE_FILE,
     WorkbenchAuthError,
     WorkbenchAuthorization,
 )
@@ -55,6 +56,7 @@ _LIVE_LOCK = threading.Lock()
 
 class CreateRunBody(BaseModel):
     case_ids: Optional[List[str]] = None
+    report_case_ids: Optional[List[str]] = None
     numeric_only: bool = True
     anchor_time: Optional[str] = None
     agent_name: Optional[str] = None
@@ -95,6 +97,8 @@ def bootstrap(settings: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         golden = merge_golden()
     except FileNotFoundError:
         golden = {"meta": {}, "cases": [], "excel_count": 0}
+    platform_cfg = settings.get("platform") or {}
+    login_sessions_path = runtime_dir() / PERSISTENCE_FILE if platform_cfg.get("persist_login") else None
     _STATE.update(
         {
             "settings": settings,
@@ -102,7 +106,11 @@ def bootstrap(settings: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
             "contracts": contracts,
             "golden": golden,
             "orchestrators": {},
-            "workbench_auth": WorkbenchAuthorization(trust_env=bool((settings.get("platform") or {}).get("trust_env"))),
+            "workbench_auth": WorkbenchAuthorization(
+                trust_env=bool(platform_cfg.get("trust_env")),
+                sessions_path=login_sessions_path,
+                ttl_seconds=int(float(platform_cfg.get("login_ttl_hours") or AUTH_TTL / 3600) * 3600),
+            ),
         }
     )
     return _STATE
@@ -208,7 +216,7 @@ async def login_workbench_account(request: Request):
     response.set_cookie(
         AUTH_COOKIE,
         key,
-        max_age=AUTH_TTL,
+        max_age=st["workbench_auth"].remaining_ttl(key),
         path="/api",
         httponly=True,
         samesite="lax",
@@ -315,6 +323,20 @@ def create_run(body: CreateRunBody, request: Request = None) -> Dict[str, Any]:
     settings = st["settings"]
     if body.anchor_time:
         _error("live_anchor_managed", "真实接口不接收历史时钟参数，实时批次必须使用当前时间")
+    report_run = body.report_case_ids is not None
+    report_contracts = []
+    if report_run:
+        if body.case_ids is not None or body.adhoc_questions is not None:
+            _error("mixed_report_run", "请单独选择报告评测题")
+        if not (settings.get("platform") or {}).get("enabled"):
+            _error("report_platform_required", "报告评测需要支持多轮对话的业务工作台连接")
+        catalog = report_catalog()
+        chosen = set(body.report_case_ids)
+        if not chosen or chosen - {contract.case_id for contract in catalog}:
+            _error("invalid_report_cases", "至少选择一道有效的报告评测题")
+        if EXPORT_CASE_ID in chosen:
+            chosen.add(SOURCE_CASE_ID)
+        report_contracts = [contract for contract in catalog if contract.case_id in chosen]
     agent_name = body.agent_name or "water-loss-agent"
     try:
         threshold = parse_threshold(body.consistency_threshold) if body.consistency_threshold is not None else 1.0
@@ -324,7 +346,7 @@ def create_run(body: CreateRunBody, request: Request = None) -> Dict[str, Any]:
         adhoc = build_adhoc_contracts(body.adhoc_questions, st["contracts"]) if body.adhoc_questions is not None else None
     except ValueError as exc:
         _error("invalid_adhoc_questions", str(exc))
-    run_contracts = adhoc or st["contracts"]
+    run_contracts = report_contracts or adhoc or st["contracts"]
     llm_evaluator = LlmEvaluator(settings.get("evaluator_llm") or {})
     ctx = build_run_context(
         datetime.now(timezone.utc),
@@ -334,8 +356,10 @@ def create_run(body: CreateRunBody, request: Request = None) -> Dict[str, Any]:
     )
     ctx = ctx.model_copy(update={"consistency_threshold": threshold})
     case_ids = [c.case_id for c in adhoc] if adhoc else body.case_ids
+    if report_run:
+        case_ids = [contract.case_id for contract in report_contracts]
     password = db_password(settings)
-    if not password or not (settings.get("database") or {}).get("user"):
+    if not report_run and (not password or not (settings.get("database") or {}).get("user")):
         _error("database_not_configured", "实时测评需要配置数据库账号与密码，不会使用历史黄金结果代替")
     connection = None
     session = None
@@ -375,12 +399,16 @@ def create_run(body: CreateRunBody, request: Request = None) -> Dict[str, Any]:
             ][:10]
     elif not client.url:
         _error("agent_not_configured", "智能体接口未配置")
-    connector = make_pg_connector(settings, password)
-    executor = SqlExecutor(
-        connect=connector,
-        timeout_seconds=int((settings.get("database") or {}).get("timeout_seconds") or 30),
-        max_rows=int((settings.get("database") or {}).get("max_rows") or 5000),
-    )
+    if report_run:
+        client.retries = 0
+        connector = executor = None
+    else:
+        connector = make_pg_connector(settings, password)
+        executor = SqlExecutor(
+            connect=connector,
+            timeout_seconds=int((settings.get("database") or {}).get("timeout_seconds") or 30),
+            max_rows=int((settings.get("database") or {}).get("max_rows") or 5000),
+        )
 
     known_ids = {c.case_id for c in run_contracts}
     if adhoc is None and case_ids and (len(set(case_ids)) != len(case_ids) or set(case_ids) - known_ids):
@@ -390,10 +418,11 @@ def create_run(body: CreateRunBody, request: Request = None) -> Dict[str, Any]:
         _error("live_run_active", "已有实时测评正在运行", 409)
     try:
         # Fail before sending the first question when SQL cannot connect.
-        try:
-            connector().close()
-        except Exception as exc:
-            _error("database_preflight_failed", f"数据库连接预检失败：{type(exc).__name__}")
+        if connector:
+            try:
+                connector().close()
+            except Exception as exc:
+                _error("database_preflight_failed", f"数据库连接预检失败：{type(exc).__name__}")
         if getattr(client, "sequential", False):
             lease = _session_guard(st, session)
             try:
@@ -459,13 +488,28 @@ def create_run(body: CreateRunBody, request: Request = None) -> Dict[str, Any]:
     return {"run_id": ctx.run_id, "status": "RUNNING", "anchor_time": ctx.anchor_time.isoformat()}
 
 
+@router.get("/api/report-cases")
+def list_report_cases():
+    return {"cases": [
+        {"case_id": contract.case_id, "question": contract.question, "source_case_id": contract.report_spec.source_case_id}
+        for contract in report_catalog()
+    ]}
+
+
 @router.get("/api/platform/status")
 def platform_status(request: Request, session_ref: Optional[UUID] = None):
     st = state()
     cfg = st["settings"].get("platform") or {}
     enabled = bool(cfg.get("enabled"))
     password_login_available = enabled
-    identity = st["workbench_auth"].identity(_browser_key(request)) if password_login_available else None
+    auth = st["workbench_auth"]
+    browser_key = _browser_key(request)
+    identity = auth.identity(browser_key) if password_login_available else None
+    restored_key = None
+    if identity is None and enabled and request.headers.get("sec-fetch-site") != "cross-site":
+        restored = auth.restore()
+        if restored:
+            restored_key, identity = restored
     selected = None
     pending = []
     if identity:
@@ -479,7 +523,6 @@ def platform_status(request: Request, session_ref: Optional[UUID] = None):
                 selected = {
                     "ref": target,
                     "task_id": session["task_id"],
-                    "task_name": session.get("task_name") or "个人空间",
                     "workbench_url": workbench_task_url(session["task_id"], session["session_id"]),
                     "blocked": blocked,
                     "awaiting_first_question": not session["session_id"],
@@ -487,13 +530,24 @@ def platform_status(request: Request, session_ref: Optional[UUID] = None):
             if blocked:
                 pending.append({"ref": session["ref"], "session_id": session["session_id"],
                                 "task_id": session["task_id"], "run_id": guard.run_id()})
-    return JSONResponse({"enabled": enabled, "password_login_available": password_login_available,
-                         "connected": identity is not None,
-                         "account_name": (identity.account_name or identity.user_id) if identity else None,
-                         "selected_session": selected, "pending_sessions": pending,
-                         "database_credentials_configured": bool(db_password(st["settings"])),
-                         "active": _LIVE_LOCK.locked(), "blocked": bool(selected and selected["blocked"])},
-                        headers={"Cache-Control": "no-store"})
+    response = JSONResponse({"enabled": enabled, "password_login_available": password_login_available,
+                             "connected": identity is not None,
+                             "account_name": (identity.account_name or identity.user_id) if identity else None,
+                             "selected_session": selected, "pending_sessions": pending,
+                             "database_credentials_configured": bool(db_password(st["settings"])),
+                             "active": _LIVE_LOCK.locked(), "blocked": bool(selected and selected["blocked"])},
+                            headers={"Cache-Control": "no-store"})
+    if restored_key:
+        response.set_cookie(
+            AUTH_COOKIE,
+            restored_key,
+            max_age=auth.remaining_ttl(restored_key),
+            path="/api",
+            httponly=True,
+            samesite="lax",
+            secure=request.url.scheme == "https",
+        )
+    return response
 
 
 class CreatePlatformSessionBody(BaseModel):
@@ -520,11 +574,11 @@ def create_platform_session(body: CreatePlatformSessionBody, request: Request):
                 _error("platform_session_retired", "原会话的首次发问未取得会话 ID，请新建测试会话", 409)
             if existing["task_id"]:
                 return {"ref": ref, "status": "ready"}
-            _error("platform_creation_unconfirmed", "上一次个人任务创建结果待确认，请新建测试会话", 409)
+            _error("platform_creation_unconfirmed", "上一次任务创建结果待确认，请新建测试会话", 409)
         try:
             if not repo.reserve_platform_session(ref, connection.profile_id):
                 _error("platform_creation_duplicate", "测试会话标识已存在，请重试", 409)
-            task_id = connection.create_personal_task(ref)
+            task_id = connection.create_task()
         except PlatformSessionError as exc:
             if exc.code == "platform_auth_expired":
                 st["workbench_auth"].discard(_browser_key(request))
@@ -535,8 +589,8 @@ def create_platform_session(body: CreatePlatformSessionBody, request: Request):
         except Exception:
             repo.discard_platform_reservation(ref)
             raise
-        repo.finish_platform_session(ref, task_id, "个人空间")
-        return {"ref": ref, "status": "ready", "task_name": "个人空间"}
+        repo.finish_platform_session(ref, task_id)
+        return {"ref": ref, "status": "ready"}
     finally:
         _LIVE_LOCK.release()
 
@@ -580,7 +634,7 @@ def get_run(run_id: str) -> Dict[str, Any]:
     if binding.is_file():
         session_binding = json.loads(binding.read_text(encoding="utf-8"))
         session = st["repo"].get_platform_session(session_binding["ref"])
-        run["platform_session"] = {**session_binding, "name": session_task_name(session_binding["ref"]),
+        run["platform_session"] = {**session_binding, "name": f"测评-{session_binding['ref'][:8]}",
                                    "session_id": session["session_id"] if session else None}
     from evaluator.evaluation_metrics import run_evaluation_metrics
     metrics = run_evaluation_metrics(st["repo"], run_id, list(_contracts_by_id(st).values()))
@@ -673,6 +727,14 @@ def get_case(run_id: str, case_id: str) -> Dict[str, Any]:
     contract = _run_contracts(state(), run_id).get(case_id)
     if contract:
         detail["contract"] = contract.model_dump(mode="json")
+        if contract.report_spec:
+            detail["report_check_labels"] = CHECK_LABELS
+            binding = state()["repo"].run_dir(run_id) / "platform_session.json"
+            if binding.is_file():
+                session_ref = json.loads(binding.read_text(encoding="utf-8"))["ref"]
+                session = state()["repo"].get_platform_session(session_ref)
+                if session and session.get("task_id"):
+                    detail["report_workbench_url"] = workbench_task_url(session["task_id"], session.get("session_id"))
     process = detail.get("process")
     if isinstance(process, dict):
         # 过程评测是展示性结论，按当前规则重算，避免旧存档里的过时措辞一直挂着。
@@ -684,7 +746,7 @@ def get_case(run_id: str, case_id: str) -> Dict[str, Any]:
         )
     from evaluator.verdict import case_judgment
     detail["judgment"] = case_judgment(
-        detail.get("llm_evaluation"),
+        detail.get("report_evaluation") or detail.get("llm_evaluation"),
         manual_verdict=detail.get("manual_verdict") or (detail.get("review") or {}).get("verdict"),
     )
     return detail
@@ -708,6 +770,9 @@ def sql_recheck(run_id: str, case_id: str, body: SqlRecheckBody):
     st = state()
     if not st["repo"].load_case_detail(run_id, case_id):
         _error("not_found", "case not found", 404)
+    contract = _run_contracts(st, run_id).get(case_id)
+    if contract and contract.report_spec:
+        _error("report_sql_unavailable", "报告题使用正文与产物核验")
     if not db_password(st["settings"]):
         _error("database_not_configured", "数据库未配置")
     db_cfg = st["settings"].get("database") or {}
@@ -739,7 +804,7 @@ def set_verdict(run_id: str, case_id: str, body: VerdictBody) -> Dict[str, Any]:
     if verdict and body.reason_code:
         from evaluator.annotations import append_annotation
 
-        artifact = detail.get("llm_evaluation") or {}
+        artifact = detail.get("report_evaluation") or detail.get("llm_evaluation") or {}
         auto_verdict = case_judgment(artifact).get("auto_verdict") or ""
         if verdict != auto_verdict:
             try:

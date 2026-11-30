@@ -162,14 +162,13 @@ def client_from_settings(settings: Dict[str, Any], *, platform_session=None, ide
     platform = settings.get("platform") or {}
     if platform.get("enabled"):
         from evaluator.stream_client import StreamAgentClient
-        from evaluator.platform_session import STREAM_URL, session_task_name
+        from evaluator.platform_session import STREAM_URL
         from evaluator.workbench_auth import WORKBENCH_ORIGIN, WORKBENCH_REFERER, WORKBENCH_TEMPLATE
 
         return StreamAgentClient.from_options(
             platform,
             session_id=platform_session["session_id"] or "", task_id=platform_session["task_id"],
             template_id=WORKBENCH_TEMPLATE, org_id=identity.org_id, login_session=identity.credential,
-            task_name=session_task_name(platform_session["ref"]),
             url=STREAM_URL, origin=WORKBENCH_ORIGIN, referer=WORKBENCH_REFERER,
             on_session_created=on_session_created, model_code=model_code,
         )

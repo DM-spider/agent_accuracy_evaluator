@@ -4,7 +4,6 @@ from __future__ import annotations
 import json
 import math
 import re
-from collections import Counter
 from datetime import datetime, timedelta, timezone
 from html import escape
 from pathlib import Path
@@ -15,6 +14,7 @@ from evaluator.normalizer import parse_number
 from evaluator.process_review import STATUS_LABELS as PROCESS_STEP_STATUSES
 from evaluator.process_review import review_from_process
 from evaluator.reconcile import align_rows
+from evaluator.report_evaluation import CHECK_LABELS
 from evaluator.verdict import ISSUE_LABELS
 
 DIMENSIONS = {
@@ -329,6 +329,32 @@ def process_html(process, review, result, index):
     return heading + overview + warnings + detail + "</section>"
 
 
+def report_case_content(detail):
+    evaluation = detail.get("report_evaluation") or {}
+    labels = {"MATCH": "通过", "MISMATCH": "未满足", "UNKNOWN": "待核验"}
+    rows = [
+        [h(CHECK_LABELS.get(key, key)), tag(item["status"], labels.get(item["status"])),
+         h(item.get("reason")), h(item.get("evidence") or "—")]
+        for key, item in (evaluation.get("dimensions") or {}).items()
+    ]
+    files = ", ".join(file["name"] for file in evaluation.get("artifacts") or [])
+    clarification = evaluation.get("clarification")
+    turns = ""
+    if clarification:
+        turns = disclosure("追问与补充", f'<p class="preserve">{h(clarification["asked"])}</p>'
+                           f'<p class="preserve">{h(clarification["reply"])}</p>')
+    answer = (detail.get("agent_answer") or {}).get("text")
+    scope = f' · 期望组织 {h(evaluation["expected_scope"])}' if evaluation.get("expected_scope") else ""
+    return (
+        '<h3>报告核验</h3>'
+        f'<p class="note">期望期间 {h(evaluation.get("expected_period") or "待核验")}{scope} · '
+        f'平台文件记录 {h(files or "未观察到")}</p>'
+        + table(["检查项", "状态", "依据", "证据"], rows)
+        + turns
+        + (disclosure("智能体回复", answer_html(answer)) if answer else "")
+    )
+
+
 def case_html(case, index, contract, process, process_review):
     item, detail, judgment = case
     result = detail.get("result") or item
@@ -338,16 +364,18 @@ def case_html(case, index, contract, process, process_review):
     review = detail.get("review") or {}
     final = judgment["final_verdict"]
     question = result.get("question") or contract.get("question") or item.get("question") or "未记录问题"
+    is_report = bool(contract.get("report_spec"))
     warnings = []
     if judgment.get("manual_verdict") and judgment["manual_verdict"] != judgment["auto_verdict"]:
         warnings.append(f'<div class="notice">人工调整：{h(VERDICTS[judgment["auto_verdict"]])} → {h(VERDICTS[final])}。以下维度和差异保留自动评估记录。复核备注：{h(review.get("note") or "未记录")}。</div>')
     elif review.get("note"):
         warnings.append(f'<p class="note">复核备注：{h(review["note"])}</p>')
     sql = detail.get("sql_snapshot") or {}
-    if not sql or sql.get("error") or sql.get("truncated") or sql.get("watermark_changed"):
+    if not is_report and (not sql or sql.get("error") or sql.get("truncated") or sql.get("watermark_changed")):
         warnings.append('<div class="notice">基准证据存在缺失、查询错误、截断或水位变化，请结合下方基准说明复核。</div>')
     if not judgment.get("has_evaluation"):
-        warnings.append('<div class="notice">尚无模型评估结果，不将历史比较数据视为当前评估结论。</div>')
+        warnings.append('<div class="notice">尚无评估结果。</div>' if is_report else
+                        '<div class="notice">尚无模型评估结果，不将历史比较数据视为当前评估结论。</div>')
     if data.get("needs_human_review"):
         warnings.append('<div class="notice">评估模型提示需要人工复核。</div>')
     confidence = rate(judgment.get("confidence")) if judgment.get("confidence") is not None else "未记录"
@@ -365,10 +393,17 @@ def case_html(case, index, contract, process, process_review):
         f'{tag(final)}'
         f'<span class="case-reason">{h(reason)}</span></summary>'
     )
+    if is_report:
+        return (
+            f'<details class="case" id="case-{index}" data-verdict="{h(final)}" data-case-detail>{summary_line}'
+            f'<div class="case-body">{"".join(warnings)}'
+            f'<p class="preserve">{h(judgment.get("summary") or "未记录评估摘要")}</p>'
+            + report_case_content(detail) + process_html(process, process_review, result, index)
+            + '</div></details>'
+        )
     body = (
         '<div class="case-body">'
         + "".join(warnings)
-        + f'<p class="question">{h(question)}</p>'
         + f'<p class="preserve">{h(judgment.get("summary") or "未记录评估摘要")}</p>'
         + f'<p class="note">模型判断置信度：{confidence}；置信度不代表回答合格率。</p>'
         + '<h3>回答 vs 标准值</h3>'
@@ -403,7 +438,6 @@ window.addEventListener('hashchange', openHash);
 document.getElementById('expand').onclick = () => evidence.forEach(item => { item.open = true; });
 document.getElementById('collapse').onclick = () => evidence.forEach(item => { item.open = false; });
 document.getElementById('print').onclick = () => window.print();
-const rows = [...document.querySelectorAll('[data-case-row]')];
 const cards = [...document.querySelectorAll('[data-case-detail]')];
 const search = document.getElementById('search');
 const status = document.getElementById('status');
@@ -412,24 +446,23 @@ function matches(el) {
   return !((status.value && el.dataset.verdict !== status.value) || (keyword && !el.textContent.toLowerCase().includes(keyword)));
 }
 function filter() {
-  rows.forEach(row => { row.hidden = !matches(row); });
   cards.forEach(card => { card.hidden = !matches(card); });
-  document.getElementById('visible-count').textContent = `显示 ${rows.filter(row => !row.hidden).length} / ${rows.length} 题`;
-  document.getElementById('filter-empty').hidden = rows.some(row => !row.hidden);
+  document.getElementById('visible-count').textContent = `显示 ${cards.filter(card => !card.hidden).length} / ${cards.length} 题`;
+  document.getElementById('filter-empty').hidden = cards.some(card => !card.hidden);
 }
 function resetFilters() { search.value = ''; status.value = ''; filter(); }
 search.oninput = filter; status.onchange = filter;
 document.getElementById('reset').onclick = resetFilters;
 let printState = null;
 window.addEventListener('beforeprint', () => {
-  if (printState === null) printState = {open: evidence.map(item => item.open), hidden: [...rows, ...cards].map(item => item.hidden)};
+  if (printState === null) printState = {open: evidence.map(item => item.open), hidden: cards.map(item => item.hidden)};
   evidence.forEach(item => { item.open = true; });
-  [...rows, ...cards].forEach(item => { item.hidden = false; });
+  cards.forEach(item => { item.hidden = false; });
 });
 window.addEventListener('afterprint', () => {
   if (printState) {
     evidence.forEach((item, i) => { item.open = printState.open[i]; });
-    [...rows, ...cards].forEach((item, i) => { item.hidden = printState.hidden[i]; });
+    cards.forEach((item, i) => { item.hidden = printState.hidden[i]; });
   }
   printState = null;
 });
@@ -445,18 +478,28 @@ def build_report(repo, run_id, contracts):
     if snapshot.exists():
         contract_map = {item["case_id"]: item for item in json.loads(snapshot.read_text(encoding="utf-8"))}
     cases = [(item, repo.load_case_detail(run_id, item["case_id"]) or {}, judgments[item["case_id"]]) for item in repo.list_cases(run_id)]
-    order = {"UNQUALIFIED": 0, "PARTIAL": 1, "UNEVALUABLE": 2, "QUALIFIED": 3}
-    cases.sort(key=lambda case: order[case[2]["final_verdict"]])
+
+    def _case_order(case):
+        turn = number(case[0].get("turn_index"))
+        if turn is None:
+            turn = number((case[1].get("result") or {}).get("turn_index"))
+        return turn if turn is not None else float("inf")
+
+    cases.sort(key=_case_order)
     total = metrics["total_questions"]
     generated = metrics["final"]["generated_questions"]
-    evaluable = metrics["numeric"]["evaluable_questions"]
-    qualified = metrics["numeric"]["qualified_questions"]
+    report_run = "report" in metrics
+    quality = metrics["report" if report_run else "numeric"]
+    evaluable = quality["evaluable_questions"]
+    qualified = quality["qualified_questions"]
     counts = metrics["final"]["statuses"]
     difference_count = sum(len(((detail.get("llm_evaluation") or {}).get("evaluation") or {}).get("differences") or []) for _, detail, _ in cases)
     run_status = run.get("status") or (run.get("summary") or {}).get("status") or "UNKNOWN"
     if counts["UNQUALIFIED"] or counts["PARTIAL"]:
         title = "部分回答尚未通过核验，需核对后再使用"
-        conclusion = f'已记录 {len(cases)} 题，其中不合格 {counts["UNQUALIFIED"]} 题、部分作答 {counts["PARTIAL"]} 题；保存 {difference_count} 条差异记录。请优先查看问题题目的明细与基准证据，修正后复测。'
+        conclusion = f'已记录 {len(cases)} 题，其中不合格 {counts["UNQUALIFIED"]} 题、部分作答 {counts["PARTIAL"]} 题。'
+        if not report_run:
+            conclusion += f'保存 {difference_count} 条差异记录。请优先查看问题题目的明细与基准证据，修正后复测。'
     elif counts["UNEVALUABLE"] or not cases:
         title = "评估证据尚不完整，需要补充后复核"
         conclusion = f'已记录 {len(cases)} 题，其中 {counts["UNEVALUABLE"]} 题无法评估。无法评估不等于回答错误，也不等于通过。'
@@ -478,11 +521,12 @@ def build_report(repo, run_id, contracts):
         return "pass" if parsed >= 1 else "fail" if parsed <= 0 else "warn"
 
     cards = [
-        ("回答合格率", rate(head["accuracy"]), f"合格 {qualified} / 可评估 {evaluable} 题", _tone(head["accuracy"])),
-        ("回答完成率", rate(head["pass_rate"]), f"已返回回答 {generated} / 计划 {total} 题", ""),
+        ("报告合格率" if report_run else "回答合格率", rate(head["accuracy"]), f"合格 {qualified} / 可评估 {evaluable} 题", _tone(head["accuracy"])),
+        ("请求完成率" if report_run else "回答完成率", rate(head["pass_rate"]), f"已返回回答 {generated} / 计划 {total} 题", ""),
         ("可评估率", rate(head["assessability"]), f"可评估 {evaluable} / 已记录 {len(cases)} 题", ""),
-        ("已记录差异", f"{difference_count} 条", "保存的自动评估明细，非问题题数", ""),
     ]
+    if not report_run:
+        cards.append(("已记录差异", f"{difference_count} 条", "保存的自动评估明细，非问题题数", ""))
     kpis = "".join(
         f'<div class="card{" " + tone if tone else ""}"><div class="num">{display}</div><div class="label">{label}</div><div class="hint">{sub}</div></div>'
         for label, display, sub, tone in cards
@@ -491,69 +535,45 @@ def build_report(repo, run_id, contracts):
     for key, label in DIMENSIONS.items():
         dim = metrics["dimension_metrics"][key]
         dim_cards.append(f'<div class="dim {"failed" if dim["mismatched"] else ""}"><div class="heading">{label}</div><h3>{rate(dim["rate"])}</h3><p>一致 {dim["matched"]} · 部分 {dim["partial"]} · 不一致 {dim["mismatched"]}</p><p class="mini-count">可核验 {dim["evaluable"]} / 已记录 {len(cases)} 题</p></div>')
+    dimension_title = "报告检查项汇总" if report_run else "七维核验结果"
+    dimension_content = (
+        table(["检查项", "通过", "未满足", "待核验"],
+              [[h(item["label"]), str(item["passed"]), str(item["failed"]), str(item["unknown"])]
+               for item in quality["checks"]], numeric_cols=(1, 2, 3))
+        if report_run else '<div class="dimensions">' + "".join(dim_cards)
+        + '</div><p class="note">各维度一致率 = 一致题数 / 可核验题数；待确认与不适用不进入分母。维度来源于自动评估，不随人工结论调整改变。</p>'
+    )
     category_rows = [[h(bucket["label"]), str(bucket["total"]), str(bucket["qualified"]), rate(bucket["pass_rate"])] for bucket in metrics.get("category_pass_rate", {}).values()]
     distribution = table(["业务专题", "已记录题数", "最终合格题数", "合格占比（全部已记录题）"], category_rows, numeric_cols=(1, 2, 3)) if len(category_rows) > 1 else ""
-    issue_counts = Counter()
-    for _, detail, judgment in cases:
-        if judgment["final_verdict"] in {"UNQUALIFIED", "PARTIAL"}:
-            codes = set(judgment.get("issue_codes") or [])
-            codes.update(diff.get("type") for diff in ((detail.get("llm_evaluation") or {}).get("evaluation") or {}).get("differences") or [] if diff.get("type"))
-            issue_counts.update(codes)
-    list_rows, sections, process_issues = [], [], []
-    process_recorded = 0
+    sections = []
     for index, case in enumerate(cases):
         item, detail, judgment = case
         contract = contract_map.get(item["case_id"], {})
         result = detail.get("result") or item
-        question = result.get("question") or contract.get("question") or "未记录问题"
-        reason = judgment.get("reason_label") or ("尚无评估" if not judgment.get("has_evaluation") else "未记录主要问题")
-        list_rows.append(f'<tr data-case-row data-verdict="{h(judgment["final_verdict"])}"><td><a href="#case-{index}">{h(item["case_id"])}</a></td><td>{h(question)}</td><td>{tag(judgment["final_verdict"])}</td><td>{h(reason)}</td><td class="num">{judgment["differences_count"]}</td></tr>')
         process = detail.get("process") or {}
         process_review = None
         if process:
-            process_recorded += 1
             process_review = review_from_process(
                 process,
                 (detail.get("agent_answer") or {}).get("text") or "",
                 result.get("agent_timings") or {},
             )
-            findings = process_review["findings"]
-            if findings:
-                titles = [finding["title"] for finding in findings[:2]]
-                if len(findings) > len(titles):
-                    titles.append(f"另有 {len(findings) - len(titles)} 项")
-                process_issues.append([f'<a href="#process-{index}">{h(item["case_id"])}</a>', h(titles)])
         sections.append(case_html(case, index, contract, process, process_review))
-    process_overview = (
-        '<h3 id="process-overview">执行过程摘要</h3>'
-        f'<p class="note">已记录过程 {process_recorded} / {len(cases)} 题 · '
-        f'发现过程问题 {len(process_issues)} 题</p>'
-    )
-    if process_issues:
-        process_overview += table(["题号", "主要过程问题"], process_issues)
     options = "".join(f'<option value="{key}">{label}</option>' for key, label in VERDICTS.items())
-    table_list = f'<div class="scroll" tabindex="0" role="region" aria-label="全部题目清单，可横向滚动"><table class="case-list"><thead><tr><th>题号</th><th>业务问题</th><th>最终结论</th><th>自动评估主要问题</th><th>差异条数</th></tr></thead><tbody>{"".join(list_rows)}</tbody></table></div>'
-    suggestions = []
-    if "WRONG_VALUE" in issue_counts:
-        suggestions.append(("核对存在差异的取数与计算过程", "根据差异位置核对实际查询、组织筛选、期间参数和计算公式。现有差异只证明结果不一致，根因需由工具查询和计算证据确定。"))
-    if any(code in issue_counts for code in ("PERIOD_MISMATCH", "SCOPE_MISMATCH", "GRAIN_MISMATCH", "UNIT_MISMATCH", "CALIBER_MISMATCH")):
-        suggestions.append(("统一查询范围、统计粒度与单位口径", "根据相应维度说明，对齐回答与基准的月份、对象、汇总方式及单位，再重新核验。"))
-    if any(code in issue_counts for code in ("MISSING_FIELD", "MISSING_ROW")):
-        suggestions.append(("补齐缺失字段或数据行", "以题目要求与基准结果为依据补全内容，确认没有遗漏必需指标和查询对象。"))
-    if counts["UNEVALUABLE"]:
-        suggestions.append(("补充无法评估题目的证据", "查看缺失回答、SQL 错误或模型评估记录，补全证据后重新评估；不要将无法评估记为数值错误。"))
-    if counts["UNQUALIFIED"] or counts["PARTIAL"]:
-        suggestions.append(("修正后按原题完整复测", "保留本次基准与结论，使用修正后的回答重新评估全部必需指标与数据行。新结果应单独记录，不能覆盖本报告的历史结论。"))
-    actions = "".join(f'<div class="action"><span class="number">{index:02d}</span><div><h3>{h(title)}</h3><p>{h(body)}</p></div></div>' for index, (title, body) in enumerate(suggestions, 1)) or '<p class="note">当前样本没有需要修正的最终结论。继续使用时应保留本次核验范围与基准条件。</p>'
     timestamps = [str((detail.get("llm_evaluation") or {}).get("created_at")) for _, detail, _ in cases if (detail.get("llm_evaluation") or {}).get("created_at")]
     timestamp = max(timestamps, default=run.get("finished_at") or run.get("started_at") or "")
     css = (Path(__file__).parent / "static" / "report.css").read_text(encoding="utf-8")
     status_summary = " · ".join(f"{label} {counts[key]} 题" for key, label in VERDICTS.items())
+    method = (
+        '<ul class="formula"><li>报告合格率为最终合格题数除以可评估题数。</li>'
+        '<li>报告按正文、期间、交付与题目要求核验。平台结构化文件记录可证明返回了产物信息，文件可打开性以实际核验为准。</li>'
+        '<li>本评测衡量报告交付和内容要求的符合性。指标真值需要独立业务基准。</li></ul>'
+        if report_run else '<ul class="formula"><li>回答合格率：最终合格题数 / 可评估题数。不是数值单元格准确率。</li><li>回答完成率：已返回回答题数 / 计划题数。成功返回不代表回答正确。</li><li>可评估率：可评估题数 / 已记录题数；未记录题数单独展示。零分母显示暂无可评估样本。</li><li>最终结论使用持久化模型评估与人工调整；七维诊断和差异使用原自动评估记录。</li><li>标准化差值 = 回答值 − 基准值；差异率 = 差值 / 基准值绝对值。未标准化不计算；零基准不计算差异率。</li><li>模型判断置信度不等于准确率；七维一致率不能取平均替代回答合格率。</li></ul>'
+    )
     return f'''<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>智能体评估报告 · {h(run_id)}</title><style>{css}</style></head><body>
 <div class="toolbar"><span>智能体评估报告 · 可离线阅读</span><button type="button" id="expand">展开全部证据</button><button type="button" id="collapse">收起证据</button><button type="button" id="print">打印 / 另存 PDF</button></div><main class="report">
-<header class="cover"><div class="eyebrow">漏损问数核验 · 评估结果报告</div><h1>{h(title)}</h1><div class="sub"><span>智能体：{h(run.get("agent_name") or "本次问数评估")}</span><span>批次：{h(run_id)}</span><span>状态：{h(RUN_STATUSES.get(run_status, run_status))}</span><span>最近评估：{h(local_time(timestamp))}（北京时间）</span></div><nav aria-label="报告目录"><a href="#overview">结果概览</a><a href="#process-overview">执行过程摘要</a><a href="#dimensions">七维诊断</a><a href="#cases">问题与证据</a><a href="#actions">改进建议</a><a href="#method">指标口径</a></nav></header>
-<section class="section {overview_class}" id="overview"><div class="section-title"><span class="index">01</span><h2>本次结果概览</h2></div><div class="conclusion"><h3>{h(title)}</h3><p>{h(conclusion)}</p></div>{warnings}<div class="kpis">{kpis}</div><p class="note">{status_summary}。结论仅适用于本次样本，不据此推断产品整体质量。</p>{distribution}{process_overview}</section>
-<section class="section" id="dimensions"><div class="section-title"><span class="index">02</span><h2>七维核验结果</h2></div><div class="dimensions">{"".join(dim_cards)}</div><p class="note">各维度一致率 = 一致题数 / 可核验题数；待确认与不适用不进入分母。维度来源于自动评估，不随人工结论调整改变。</p></section>
-<section class="section" id="cases"><div class="section-title"><span class="index">03</span><h2>问题清单与核验证据</h2></div><div class="report-filters"><label for="search">查找题目</label><input id="search" type="search" placeholder="题号、问题或关键词"><label for="status">结论</label><select id="status"><option value="">全部结论</option>{options}</select><button id="reset" type="button">重置</button><span id="visible-count" class="note" aria-live="polite">显示 {len(cases)} / {len(cases)} 题</span></div><p class="note">筛选仅影响题目清单；首页统计与下方完整证据保持整批范围。点击题号定位详情。</p>{table_list}<p id="filter-empty" class="empty" hidden>没有符合筛选条件的题目。</p><div class="case-stack"><h3 class="case-stack-title">题目详情</h3>{"".join(sections) if sections else '<p class="empty">本批次尚无题目结果。</p>'}</div></section>
-<section class="section" id="actions"><div class="section-title"><span class="index">04</span><h2>建议的核对与复测事项</h2></div><p class="note">以下为基于本批次问题类型的建议，尚未执行；不代表已经确定根因。</p><div class="actions">{actions}</div></section>
-<section class="section" id="method"><div class="section-title"><span class="index">05</span><h2>如何理解报告指标</h2></div><ul class="formula"><li>回答合格率：最终合格题数 / 可评估题数。不是数值单元格准确率。</li><li>回答完成率：已返回回答题数 / 计划题数。成功返回不代表回答正确。</li><li>可评估率：可评估题数 / 已记录题数；未记录题数单独展示。零分母显示暂无可评估样本。</li><li>最终结论使用持久化模型评估与人工调整；七维诊断和差异使用原自动评估记录。</li><li>标准化差值 = 回答值 − 基准值；差异率 = 差值 / 基准值绝对值。未标准化不计算；零基准不计算差异率。</li><li>模型判断置信度不等于准确率；七维一致率不能取平均替代回答合格率。</li></ul></section><footer class="footer">批次 {h(run_id)} · 所有数据来自导出时保存的评估、回答、原评分基准和人工复核记录。后续 SQL 补查单独展示，不改变历史评分。<br>本文件可离线转发；正文不包含原始请求 JSON 或会话凭据。<p class="print-hint">打印时会展开全部证据并输出完整题目清单，打印结束后恢复阅读状态。</p></footer></main><script>{REPORT_SCRIPT}</script></body></html>'''
+<header class="cover"><div class="eyebrow">{"智能体输出报告 · 评估结果报告" if report_run else "漏损问数核验 · 评估结果报告"}</div><h1>{h(title)}</h1><div class="sub"><span>智能体：{h(run.get("agent_name") or "本次问数评估")}</span><span>批次：{h(run_id)}</span><span>状态：{h(RUN_STATUSES.get(run_status, run_status))}</span><span>最近评估：{h(local_time(timestamp))}（北京时间）</span></div><nav aria-label="报告目录"><a href="#overview">结果概览</a><a href="#dimensions">{h(dimension_title)}</a><a href="#cases">题目详情</a><a href="#method">指标口径</a></nav></header>
+<section class="section {overview_class}" id="overview"><div class="section-title"><span class="index">01</span><h2>本次结果概览</h2></div><div class="conclusion"><h3>{h(title)}</h3><p>{h(conclusion)}</p></div>{warnings}<div class="kpis">{kpis}</div><p class="note">{status_summary}。结论仅适用于本次样本，不据此推断产品整体质量。</p>{distribution}</section>
+<section class="section" id="dimensions"><div class="section-title"><span class="index">02</span><h2>{h(dimension_title)}</h2></div>{dimension_content}</section>
+<section class="section" id="cases"><div class="section-title"><span class="index">03</span><h2>题目详情与核验证据</h2></div><div class="report-filters"><label for="search">查找题目</label><input id="search" type="search" placeholder="题号、问题或关键词"><label for="status">结论</label><select id="status"><option value="">全部结论</option>{options}</select><button id="reset" type="button">重置</button><span id="visible-count" class="note" aria-live="polite">显示 {len(cases)} / {len(cases)} 题</span></div><p class="note">题目按评测顺序排列；筛选仅影响下方题目详情，概览统计保持整批范围。</p><p id="filter-empty" class="empty" hidden>没有符合筛选条件的题目。</p>{"".join(sections) if sections else '<p class="empty">本批次尚无题目结果。</p>'}</section>
+<section class="section" id="method"><div class="section-title"><span class="index">04</span><h2>如何理解报告指标</h2></div>{method}</section><footer class="footer">批次 {h(run_id)} · {"证据来自保存的报告评测、智能体回复与人工复核。" if report_run else "所有数据来自导出时保存的评估、回答、原评分基准和人工复核记录。后续 SQL 补查单独展示，不改变历史评分。"}<br>本文件可离线转发；正文不包含原始请求 JSON 或会话凭据。<p class="print-hint">打印时会展开全部证据，打印结束后恢复阅读状态。</p></footer></main><script>{REPORT_SCRIPT}</script></body></html>'''

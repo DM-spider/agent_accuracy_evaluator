@@ -10,13 +10,11 @@ from fastapi.testclient import TestClient
 from evaluator import api
 from evaluator.app import app
 from evaluator.platform_session import (
-    PERSONAL_TASK_PREFIX,
     STREAM_PATH,
     TASK_CREATE_PATH,
     TEMPLATE_DETAIL_PATH,
     PlatformConnection,
     created_task_id,
-    session_task_name,
     template_model_code,
     workbench_task_url,
 )
@@ -67,7 +65,7 @@ def test_template_model_code_fetch_uses_current_account_headers():
     assert seen[0].headers["x-org-id"] == "org-A"
 
 
-def test_personal_task_creation_uses_personal_prefix_and_current_account_headers():
+def test_task_creation_uses_template_only_and_current_account_headers():
     connection = PlatformConnection(
         {"headers_timeout_seconds": 5},
         SimpleNamespace(user_id="user-A", org_id="org-A", credential="test-credential"),
@@ -81,14 +79,10 @@ def test_personal_task_creation_uses_personal_prefix_and_current_account_headers
             "data": {"success": True, "taskId": "personal-task"},
         })
 
-    ref = "1234567890abcdef1234567890abcdef"
-    task_id = connection.create_personal_task(ref, transport=httpx.MockTransport(handle))
+    task_id = connection.create_task(transport=httpx.MockTransport(handle))
     assert task_id == "personal-task"
     assert seen[0].url.path == TASK_CREATE_PATH
-    assert json.loads(seen[0].content) == {
-        "taskName": f"{PERSONAL_TASK_PREFIX}测评-12345678",
-        "templateId": WORKBENCH_TEMPLATE,
-    }
+    assert json.loads(seen[0].content) == {"templateId": WORKBENCH_TEMPLATE}
     assert seen[0].headers["x-session-id"] == "test-credential"
     assert seen[0].headers["x-org-id"] == "org-A"
 
@@ -138,12 +132,12 @@ def authorize(client, account="A"):
 
 def connect_platform(monkeypatch, handle):
     transport = httpx.MockTransport(handle)
-    create_personal_task = PlatformConnection.create_personal_task
+    create_task = PlatformConnection.create_task
     fetch_model_code = PlatformConnection.fetch_model_code
     factory = api.client_from_settings
 
-    def mocked_create_personal_task(self, ref):
-        return create_personal_task(self, ref, transport=transport)
+    def mocked_create_task(self):
+        return create_task(self, transport=transport)
 
     def mocked_fetch_model_code(self):
         return fetch_model_code(self, transport=transport)
@@ -153,16 +147,16 @@ def connect_platform(monkeypatch, handle):
         client.transport = transport
         return client
 
-    monkeypatch.setattr(PlatformConnection, "create_personal_task", mocked_create_personal_task)
+    monkeypatch.setattr(PlatformConnection, "create_task", mocked_create_task)
     monkeypatch.setattr(PlatformConnection, "fetch_model_code", mocked_fetch_model_code)
     monkeypatch.setattr(api, "client_from_settings", mocked_client_factory)
 
 
-def password_client(tmp_path, monkeypatch):
+def password_client(tmp_path, monkeypatch, **platform_overrides):
     settings = {
         "paths": {"runtime_dir": str(tmp_path)},
         "database": {"user": "test", "password": "test"},
-        "platform": {"enabled": True, "retries": 2},
+        "platform": {"enabled": True, "retries": 2, **platform_overrides},
         "watermark": {"enabled": False},
     }
     monkeypatch.setattr(api, "_STATE", {})
@@ -170,6 +164,49 @@ def password_client(tmp_path, monkeypatch):
     monkeypatch.setattr(api, "SqlExecutor", lambda **kwargs: StubSqlExecutor())
     api.bootstrap(settings)
     return TestClient(app, base_url="http://127.0.0.1:8765"), settings
+
+
+def test_login_survives_service_restart_when_persistence_enabled(tmp_path, monkeypatch):
+    client, settings = password_client(tmp_path, monkeypatch, persist_login=True)
+    attach_password_login(client)
+    _, login = _password_login(client)
+    assert login.status_code == 200, login.text
+
+    saved = tmp_path / "workbench_login.json"
+    assert saved.exists()
+    assert saved.stat().st_mode & 0o777 == 0o600
+    assert "sensitive-password" not in saved.read_text(encoding="utf-8")
+
+    monkeypatch.setattr(api, "_STATE", {})
+    api.bootstrap(settings)
+    status = client.get("/api/platform/status").json()
+    assert status["connected"] and status["account_name"] == "C"
+
+
+def test_lost_browser_cookie_can_resume_from_saved_login(tmp_path, monkeypatch):
+    client, settings = password_client(tmp_path, monkeypatch, persist_login=True)
+    attach_password_login(client)
+    _, login = _password_login(client)
+    assert login.status_code == 200, login.text
+
+    monkeypatch.setattr(api, "_STATE", {})
+    api.bootstrap(settings)
+    fresh = TestClient(app, base_url="http://127.0.0.1:8765")
+    status = fresh.get("/api/platform/status")
+    assert status.json()["connected"]
+    assert AUTH_COOKIE + "=" in status.headers["set-cookie"]
+
+
+def test_persistence_disabled_keeps_login_in_memory_only(tmp_path, monkeypatch):
+    client, settings = password_client(tmp_path, monkeypatch)
+    attach_password_login(client)
+    _, login = _password_login(client)
+    assert login.status_code == 200, login.text
+    assert not (tmp_path / "workbench_login.json").exists()
+
+    monkeypatch.setattr(api, "_STATE", {})
+    api.bootstrap(settings)
+    assert client.get("/api/platform/status").json()["connected"] is False
 
 
 def attach_password_login(
@@ -330,17 +367,13 @@ def test_password_login_with_inline_org_creates_a_session(tmp_path, monkeypatch)
     assert status["connected"] and status["account_name"] == "C"
 
     messages = []
-    expected_task_name = None
 
     def platform_handle(request):
-        nonlocal expected_task_name
         body = json.loads(request.content)
         assert request.headers["x-session-id"] == "secret-cookie-C"
         assert request.headers["x-org-id"] == "org-C"
         if request.url.path == TASK_CREATE_PATH:
-            expected_task_name = body["taskName"]
-            assert expected_task_name.startswith(PERSONAL_TASK_PREFIX)
-            assert body["templateId"] == WORKBENCH_TEMPLATE
+            assert body == {"templateId": WORKBENCH_TEMPLATE}
             return httpx.Response(200, json={
                 "respCode": "SUCCESS",
                 "data": {"success": True, "taskId": "personal-password"},
@@ -362,7 +395,7 @@ def test_password_login_with_inline_org_creates_a_session(tmp_path, monkeypatch)
     assert batch["platform_session"]["session_id"] == "session-password"
     assert messages[0]["sessionId"] == ""
     assert challenge and messages[0]["taskId"] == "personal-password"
-    assert messages[0]["taskName"] == expected_task_name == session_task_name(ref)
+    assert "taskName" not in messages[0]
     assert messages[0]["modelCode"] == "DeepSeek-V4-Flash-INT8"
 
 
@@ -383,6 +416,7 @@ def test_password_login_resolves_current_org_when_login_response_omits_it(tmp_pa
         assert request.headers["x-session-id"] == "secret-exchange-cookie-C"
         assert request.headers["x-org-id"] == "org-C"
         assert request.url.path == TASK_CREATE_PATH
+        assert json.loads(request.content) == {"templateId": WORKBENCH_TEMPLATE}
         return httpx.Response(200, json={
             "respCode": "SUCCESS",
             "data": {"success": True, "taskId": "personal-oauth"},
@@ -436,8 +470,7 @@ def test_create_two_sessions_and_persist_first_stream_binding(workbench, monkeyp
         assert request.headers["x-session-id"] == "secret-cookie-A"
         assert request.headers["cookie"] == "SESSION_ID=secret-cookie-A"
         if request.url.path == TASK_CREATE_PATH:
-            assert body["templateId"] == WORKBENCH_TEMPLATE
-            assert body["taskName"].startswith(PERSONAL_TASK_PREFIX)
+            assert body == {"templateId": WORKBENCH_TEMPLATE}
             task_requests.append(body)
             return httpx.Response(200, json={
                 "respCode": "SUCCESS",
@@ -468,7 +501,7 @@ def test_create_two_sessions_and_persist_first_stream_binding(workbench, monkeyp
     selected = client.get("/api/platform/status", params={"session_ref": ref_a}).json()["selected_session"]
     assert selected["awaiting_first_question"]
     assert selected["task_id"] == "personal-1"
-    assert selected["task_name"] == "个人空间"
+    assert "task_name" not in selected
     assert selected["workbench_url"] == workbench_task_url("personal-1")
     run_a = run(client, ref_a, ("CX-001", "CX-002"))
     ready_a = client.get("/api/platform/status", params={"session_ref": ref_a}).json()["selected_session"]
@@ -477,16 +510,9 @@ def test_create_two_sessions_and_persist_first_stream_binding(workbench, monkeyp
     run_b = run(client, ref_b)
     assert [payload["sessionId"] for payload in messages] == ["", "session-1", ""]
     assert [payload["taskId"] for payload in messages] == ["personal-1", "personal-1", "personal-2"]
-    assert [payload["taskName"] for payload in messages] == [
-        session_task_name(ref_a),
-        session_task_name(ref_a),
-        session_task_name(ref_b),
-    ]
+    assert all("taskName" not in payload for payload in messages)
     assert {payload["modelCode"] for payload in messages} == {"DeepSeek-V4-Flash-INT8"}
-    assert [request["taskName"] for request in task_requests] == [
-        session_task_name(ref_a),
-        session_task_name(ref_b),
-    ]
+    assert task_requests == [{"templateId": WORKBENCH_TEMPLATE}] * 2
     assert unexpected_paths == []
     identity = api.state()["workbench_auth"].identity(client.cookies.get(AUTH_COOKIE))
     sessions = api.state()["repo"].list_platform_sessions(PlatformConnection({}, identity).profile_id)
@@ -508,6 +534,7 @@ def test_first_stream_without_id_keeps_original_session_blocked(workbench, monke
     def handle(request):
         body = json.loads(request.content)
         if request.url.path == TASK_CREATE_PATH:
+            assert body == {"templateId": WORKBENCH_TEMPLATE}
             task_requests.append(body)
             return httpx.Response(200, json={
                 "respCode": "SUCCESS",
@@ -550,7 +577,7 @@ def test_first_stream_without_id_keeps_original_session_blocked(workbench, monke
     assert len(messages) == 2
 
 
-def test_personal_task_creation_timeout_is_not_retried(workbench, monkeypatch):
+def test_task_creation_timeout_is_not_retried(workbench, monkeypatch):
     client, _ = workbench
     calls = []
 
@@ -606,7 +633,7 @@ def test_switch_account_uses_current_identity_and_rejects_former_session(workben
         identity = request.headers["x-session-id"].rsplit("-", 1)[-1]
         remote_calls.append((identity, request.url.path, request.headers["x-org-id"]))
         if request.url.path == TASK_CREATE_PATH:
-            assert body["taskName"].startswith(PERSONAL_TASK_PREFIX)
+            assert body == {"templateId": WORKBENCH_TEMPLATE}
             return httpx.Response(200, json={
                 "respCode": "SUCCESS",
                 "data": {"success": True, "taskId": f"personal-{identity}"},

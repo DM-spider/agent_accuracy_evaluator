@@ -602,3 +602,12 @@ pre { white-space: pre-wrap; overflow-wrap: anywhere; }
   .llm-confidence { margin-left: 0; }
   .dimension-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
+
+.report-questions { min-width: 0; border: 1px solid var(--line); margin: 10px 0; }
+.report-selection[hidden], .tabs button[hidden], .evidence .pane[hidden] { display: none; }
+.report-selection .btn { padding: 4px 8px; }
+#report-case-options { max-height: 220px; overflow: auto; overscroll-behavior: contain; }
+#report-case-options label { display: flex; align-items: baseline; gap: 8px; margin: 6px 0; }
+#report-case-options input { width: auto; flex: 0 0 auto; }
+.evidence[data-evaluation="report"] .pane { height: auto; min-height: 0; max-height: 480px; }
+.evidence[data-file-only] .pane { grid-column: 1 / -1; }

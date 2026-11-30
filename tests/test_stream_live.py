@@ -73,7 +73,7 @@ def test_fragmented_unicode_queue_tools_and_completion(contract, ctx):
     assert answer.timings["first_answer_ms"] is not None
     assert answer.timings["completed_ms"] >= answer.timings["first_answer_ms"]
     assert answer.timings["server_duration_ms"] is None
-    assert set(calls[0]) == {"sessionId", "taskId", "templateId", "taskName", "message"}
+    assert set(calls[0]) == {"sessionId", "taskId", "templateId", "message"}
     assert "sensitive" not in answer.model_dump_json()
     assert "secret-cookie" not in answer.model_dump_json()
 
@@ -175,6 +175,38 @@ def test_non_stream_business_error_keeps_public_diagnostic(contract, ctx):
         "respCode": "E999",
         "respMsg": "task is not ready password=[REDACTED]",
     }
+
+
+def test_report_stream_can_exceed_the_legacy_four_megabyte_limit(ctx):
+    from evaluator.report_evaluation import report_catalog
+
+    contract = report_catalog()[0]
+    answer_text = "R" * 4_200_000
+    payload = done(answer_text).encode()
+
+    class WholeStream(httpx.SyncByteStream):
+        def __iter__(self):
+            yield payload
+
+    def handle(request):
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            stream=WholeStream(),
+        )
+
+    client = StreamAgentClient(
+        session_id="report-session",
+        task_id="report-task",
+        template_id="tpl",
+        org_id="org",
+        login_session="secret-cookie",
+        transport=httpx.MockTransport(handle),
+    )
+    answer = client.ask(contract, ctx)
+    assert answer.completion_status == "completed"
+    assert answer.error is None
+    assert len(answer.text) == len(answer_text)
 
 
 @pytest.mark.parametrize("bad", [frame("heartbeat", session_id="other"), frame("response.completed", response={"status": "in_progress"})])

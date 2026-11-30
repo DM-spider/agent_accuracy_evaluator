@@ -1,4 +1,4 @@
-"""Create evaluation sessions in the workbench's personal task area."""
+"""Create native workbench tasks for evaluation sessions."""
 from __future__ import annotations
 
 import hashlib
@@ -13,7 +13,6 @@ TASK_CREATE_PATH = "/cc-control/api/user/mid-platform/task/create"
 TEMPLATE_DETAIL_PATH = "/cc-control/api/user/task-template/detail"
 STREAM_PATH = "/cc-control/api/user/mid-platform/session/message/stream"
 STREAM_URL = WORKBENCH_ORIGIN + STREAM_PATH
-PERSONAL_TASK_PREFIX = "[个人空间]"
 
 
 def platform_headers(credential, org_id, origin, referer):
@@ -25,10 +24,6 @@ def authorization_status(status_code, payload=None):
     if isinstance(payload, dict) and payload.get("respCode") == "E201":
         return "expired"
     return {401: "expired", 403: "denied"}.get(status_code)
-
-
-def session_task_name(ref):
-    return f"{PERSONAL_TASK_PREFIX}测评-{ref[:8]}"
 
 
 def workbench_task_url(task_id, session_id=None):
@@ -92,8 +87,8 @@ class PlatformConnection:
         profile = [identity.user_id, identity.org_id, WORKBENCH_TEMPLATE]
         self.profile_id = hashlib.sha256(json.dumps(profile, sort_keys=True).encode()).hexdigest()
 
-    def create_personal_task(self, ref, *, transport=None):
-        """Create a native personal task for one evaluator session."""
+    def create_task(self, *, transport=None):
+        """Create one task through the workbench's native task-area flow."""
         credential = self.identity.credential
         headers = platform_headers(credential, self.identity.org_id, WORKBENCH_ORIGIN, WORKBENCH_REFERER)
         headers["accept"] = "application/json"
@@ -103,12 +98,12 @@ class PlatformConnection:
                 response = client.post(
                     WORKBENCH_ORIGIN + TASK_CREATE_PATH,
                     headers=headers,
-                    json={"taskName": session_task_name(ref), "templateId": WORKBENCH_TEMPLATE},
+                    json={"templateId": WORKBENCH_TEMPLATE},
                 )
         except (httpx.ConnectError, httpx.ConnectTimeout):
-            raise PlatformSessionError("platform_task_unreachable", "无法连接业务平台，未创建个人空间任务") from None
+            raise PlatformSessionError("platform_task_unreachable", "无法连接业务平台，未创建任务") from None
         except httpx.RequestError:
-            raise PlatformSessionError("platform_task_uncertain", "创建个人空间任务时连接中断，远端状态待确认",
+            raise PlatformSessionError("platform_task_uncertain", "创建任务时连接中断，远端状态待确认",
                                        uncertain=True) from None
         try:
             payload = response.json()
@@ -120,18 +115,18 @@ class PlatformConnection:
         if auth_state == "denied":
             raise PlatformSessionError("platform_auth_denied", "智能体工作台拒绝当前账号的请求", 403)
         if not response.is_success:
-            raise PlatformSessionError("platform_task_failed", f"业务平台创建个人空间任务返回 HTTP {response.status_code}")
+            raise PlatformSessionError("platform_task_failed", f"业务平台创建任务返回 HTTP {response.status_code}")
         if not isinstance(payload, dict):
-            raise PlatformSessionError("platform_task_response_invalid", "业务平台未返回有效的个人空间任务 ID")
+            raise PlatformSessionError("platform_task_response_invalid", "业务平台未返回有效的任务 ID")
         response_data = payload.get("data")
         if not isinstance(response_data, dict):
             response_data = {}
         success_code = payload.get("respCode") in (None, "SUCCESS")
         if not success_code or response_data.get("success") is False:
-            raise PlatformSessionError("platform_task_failed", "业务平台拒绝创建个人空间任务")
+            raise PlatformSessionError("platform_task_failed", "业务平台拒绝创建任务")
         task_id = created_task_id(payload, credential)
         if not task_id:
-            raise PlatformSessionError("platform_task_response_invalid", "业务平台未返回有效的个人空间任务 ID")
+            raise PlatformSessionError("platform_task_response_invalid", "业务平台未返回有效的任务 ID")
         return task_id
 
     def fetch_model_code(self, *, transport=None):

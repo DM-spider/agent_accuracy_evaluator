@@ -71,6 +71,9 @@ def test_platform_config_is_limited_to_operational_parameters(tmp_path):
 [platform]
 enabled = true
 headers_timeout_seconds = 12
+read_timeout_seconds = 1800
+total_timeout_seconds = 1800
+max_stream_bytes = 64000000
 browser_authorization = true
 curl = "not a request"
 authorization_file = "missing.env"
@@ -78,4 +81,7 @@ org_id = "test-org"
 """)
     platform = settings_mod.load_settings(path)["platform"]
     assert platform["enabled"] and platform["headers_timeout_seconds"] == 12
+    assert platform["read_timeout_seconds"] == 1800
+    assert platform["total_timeout_seconds"] == 1800
+    assert platform["max_stream_bytes"] == 64_000_000
     assert {"browser_authorization", "curl", "authorization_file", "org_id"}.isdisjoint(platform)

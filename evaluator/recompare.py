@@ -169,6 +169,9 @@ def replay_runtime(
             if contract is None:
                 skipped.append({"run_id": run_dir.name, "case_id": case_id, "reason": "契约快照里没有这道题"})
                 continue
+            if contract.report_spec:
+                skipped.append({"run_id": run_dir.name, "case_id": case_id, "reason": "报告题使用正文与产物核验"})
+                continue
             answer_payload = _read_json(case_dir / "agent_answer.json")
             if not isinstance(answer_payload, dict):
                 skipped.append({"run_id": run_dir.name, "case_id": case_id, "reason": "缺少 agent_answer.json"})

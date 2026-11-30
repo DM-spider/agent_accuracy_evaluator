@@ -33,6 +33,8 @@ def _load_contracts(repo, run_id: str, fallback: List[CaseContract]) -> Dict[str
 
 
 def _rejudge_one(repo, contract: CaseContract, run_id: str, case_id: str, llm_evaluator):
+    if contract.report_spec:
+        return None
     detail = repo.load_case_detail(run_id, case_id)
     if not detail:
         return None
@@ -79,6 +81,9 @@ def main() -> int:
         print(f"找不到运行批次 {args.run}")
         return 2
     contracts = _load_contracts(repo, args.run, st["contracts"])
+    if contracts and all(contract.report_spec for contract in contracts.values()):
+        print("报告批次使用正文与产物核验，请在平台题目详情复核。")
+        return 2
     from evaluator.llm_client import LlmEvaluator
 
     llm_evaluator = LlmEvaluator((st["settings"] or {}).get("evaluator_llm") or {})

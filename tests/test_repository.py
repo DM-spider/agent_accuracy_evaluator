@@ -104,7 +104,7 @@ def test_llm_evaluation_files_and_index_have_no_api_key(tmp_path):
         assert row["verdict"] == "QUALIFIED"
 
 
-def test_platform_sessions_migrate_to_personal_tasks(tmp_path):
+def test_platform_sessions_migrate_to_task_ids(tmp_path):
     db_path = tmp_path / "e.db"
     with sqlite3.connect(db_path) as conn:
         conn.execute(
@@ -134,7 +134,7 @@ def test_platform_sessions_migrate_to_personal_tasks(tmp_path):
 
     repo = Repository(db_path=db_path, runs_dir=tmp_path / "runs")
     assert repo.reserve_platform_session("ref-a", "profile")
-    repo.finish_platform_session("ref-a", "personal-task-a", "个人空间")
+    repo.finish_platform_session("ref-a", "task-a")
     repo.bind_platform_session("ref-a", "session-a")
 
     with repo._connect() as conn:
@@ -153,6 +153,32 @@ def test_platform_sessions_migrate_to_personal_tasks(tmp_path):
     assert old["task_name"] == "历史空间"
     assert old["retired"] == 1
     fresh = repo.get_platform_session("ref-a")
-    assert fresh["task_id"] == "personal-task-a"
-    assert fresh["task_name"] == "个人空间"
+    assert fresh["task_id"] == "task-a"
+    assert fresh["task_name"] is None
     assert repo.get_platform_session("ref-a")["session_id"] == "session-a"
+
+
+def test_mistaken_personal_space_records_are_retired(tmp_path):
+    db_path = tmp_path / "e.db"
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            """CREATE TABLE platform_sessions (
+                ref TEXT PRIMARY KEY,
+                profile_id TEXT NOT NULL,
+                session_id TEXT UNIQUE,
+                task_id TEXT,
+                task_name TEXT,
+                retired INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL
+            )"""
+        )
+        conn.execute(
+            """INSERT INTO platform_sessions
+               (ref, profile_id, session_id, task_id, task_name, retired, created_at)
+               VALUES ('wrong-ref', 'profile', 'wrong-session', 'wrong-task', '个人空间', 0, 'now')"""
+        )
+
+    repo = Repository(db_path=db_path, runs_dir=tmp_path / "runs")
+    wrong = repo.get_platform_session("wrong-ref")
+    assert wrong["retired"] == 1
+    assert repo.list_platform_sessions("profile") == []

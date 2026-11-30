@@ -147,27 +147,26 @@ class Repository:
             )
             conn.execute("DROP TABLE platform_sessions_old")
         conn.execute("DROP TABLE IF EXISTS platform_default_spaces")
+        conn.execute(
+            """UPDATE platform_sessions
+               SET retired = 1
+               WHERE task_name = '个人空间' OR task_name LIKE '[个人空间]%'"""
+        )
 
-    def reserve_platform_session(
-        self,
-        ref: str,
-        profile_id: str,
-        task_id: Optional[str] = None,
-        task_name: Optional[str] = None,
-    ) -> bool:
+    def reserve_platform_session(self, ref: str, profile_id: str) -> bool:
         with self._connect() as conn:
             return conn.execute(
                 """INSERT OR IGNORE INTO platform_sessions
-                   (ref, profile_id, task_id, task_name, created_at)
-                   VALUES (?, ?, ?, ?, ?)""",
-                (ref, profile_id, task_id, task_name, _now()),
+                   (ref, profile_id, created_at)
+                   VALUES (?, ?, ?)""",
+                (ref, profile_id, _now()),
             ).rowcount == 1
 
-    def finish_platform_session(self, ref: str, task_id: str, task_name: Optional[str] = None) -> None:
+    def finish_platform_session(self, ref: str, task_id: str) -> None:
         with self._connect() as conn:
             conn.execute(
-                "UPDATE platform_sessions SET task_id = ?, task_name = COALESCE(?, task_name) WHERE ref = ?",
-                (task_id, task_name, ref),
+                "UPDATE platform_sessions SET task_id = ? WHERE ref = ?",
+                (task_id, ref),
             )
 
     def bind_platform_session(self, ref: str, session_id: str) -> None:
@@ -194,7 +193,9 @@ class Repository:
 
     def list_platform_sessions(self, profile_id: str) -> List[Dict[str, Any]]:
         with self._connect() as conn:
-            rows = conn.execute("SELECT * FROM platform_sessions WHERE task_id IS NOT NULL AND profile_id = ? ORDER BY created_at DESC",
+            rows = conn.execute("""SELECT * FROM platform_sessions
+                                   WHERE task_id IS NOT NULL AND retired = 0 AND profile_id = ?
+                                   ORDER BY created_at DESC""",
                                 (profile_id,))
             return [dict(row) for row in rows]
 
@@ -264,6 +265,7 @@ class Repository:
         sql_payload: Any = None,
         logs: Any = None,
         process_payload: Any = None,
+        report_evaluation: Any = None,
     ) -> None:
         case_dir = self.run_dir(run_id) / "cases" / result.case_id
         case_dir.mkdir(parents=True, exist_ok=True)
@@ -276,6 +278,10 @@ class Repository:
             (case_dir / "logs.json").write_text(json.dumps(logs, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
         if process_payload is not None:
             self._save_process(case_dir, process_payload)
+        if report_evaluation is not None:
+            (case_dir / "report_evaluation.json").write_text(
+                json.dumps(report_evaluation, ensure_ascii=False, indent=2), encoding="utf-8"
+            )
         (case_dir / "result.json").write_text(result.model_dump_json(indent=2), encoding="utf-8")
 
         with self._connect() as conn:
@@ -412,7 +418,8 @@ class Repository:
         case_dir = self.run_dir(run_id) / "cases" / case_id
         detail = dict(cases[case_id])
         detail["sql_rechecks"] = [json.loads(p.read_text(encoding="utf-8")) for p in sorted((case_dir / "sql_rechecks").glob("*.json"))]
-        for name in ("result.json", "agent_answer.json", "sql_snapshot.json", "llm_evaluation.json", "logs.json", "process.json"):
+        for name in ("result.json", "agent_answer.json", "sql_snapshot.json", "llm_evaluation.json",
+                     "report_evaluation.json", "logs.json", "process.json"):
             path = case_dir / name
             key = name.replace(".json", "")
             if path.exists():

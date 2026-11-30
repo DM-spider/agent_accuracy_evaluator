@@ -4,18 +4,14 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Any, Dict
 
 from openpyxl import Workbook
 
 from evaluator.contract_loader import load_contracts
 from evaluator.evaluation_metrics import run_evaluation_metrics
 from evaluator.process_review import review_from_process
+from evaluator.report_evaluation import CHECK_LABELS
 from evaluator.repository import Repository
-
-
-def _case_judgments(repo: Repository, run_id: str) -> Dict[str, Any]:
-    return (run_evaluation_metrics(repo, run_id, load_contracts()).get("case_judgments") or {})
 
 
 def export_json(repo: Repository, run_id: str, dest: Path) -> Path:
@@ -32,10 +28,14 @@ def export_json(repo: Repository, run_id: str, dest: Path) -> Path:
 def export_xlsx(repo: Repository, run_id: str, dest: Path) -> Path:
     run = repo.get_run(run_id) or {}
     summary = run.get("summary") or {}
+    evaluation = run_evaluation_metrics(repo, run_id, load_contracts())
     wb = Workbook()
     ws = wb.active
     ws.title = "概览"
     ws.append(["指标", "值"])
+    if "report" in evaluation:
+        _write_report_sheets(wb, repo, run_id, evaluation)
+        return _save_workbook(wb, dest)
     for key in (
         "run_id",
         "status",
@@ -57,7 +57,7 @@ def export_xlsx(repo: Repository, run_id: str, dest: Path) -> Path:
     for key, value in (summary.get("timing_summary") or {}).items():
         ws.append([key, value])
     cases_ws = wb.create_sheet("题目")
-    judgments = _case_judgments(repo, run_id)
+    judgments = evaluation["case_judgments"]
     cases_ws.append(["题号", "状态", "最终结论", "人工平反", "一致性", "场景", "主要失败", "准确率", "覆盖率", "错误值", "缺失", "多余", "轮次", "完成状态", "首段回答ms", "完整响应ms", "SQL耗时ms", "时间筛选", "对齐问题"])
     for item in repo.list_cases(run_id):
         metrics = item.get("metrics") or {}
@@ -158,6 +158,36 @@ def export_xlsx(repo: Repository, run_id: str, dest: Path) -> Path:
                 ),
             ]
         )
+    return _save_workbook(wb, dest)
+
+
+def _write_report_sheets(wb, repo, run_id, evaluation):
+    overview = wb.active
+    overview.append(["批次", run_id])
+    overview.append(["计划题数", evaluation["total_questions"]])
+    overview.append(["请求完成率", evaluation["headline"]["pass_rate"]])
+    overview.append(["报告合格率", evaluation["headline"]["accuracy"]])
+    overview.append(["可评估率", evaluation["headline"]["assessability"]])
+    cases = wb.create_sheet("报告题")
+    cases.append(["题号", "提问", "最终结论", "响应状态", "完整响应ms", "期望期间", "期望组织", "平台文件记录", "智能体回复", "人工复核备注"])
+    checks = wb.create_sheet("报告核验")
+    checks.append(["题号", "检查项", "状态", "依据", "证据"])
+    for case_id, judgment in evaluation["case_judgments"].items():
+        detail = repo.load_case_detail(run_id, case_id) or {}
+        payload = detail.get("report_evaluation") or {}
+        result = detail.get("result") or {}
+        cases.append([
+            case_id, result.get("question"), judgment.get("final_verdict"), result.get("completion_status"),
+            (result.get("agent_timings") or {}).get("completed_ms"), payload.get("expected_period"), payload.get("expected_scope"),
+            "、".join(file["name"] for file in payload.get("artifacts") or []),
+            (detail.get("agent_answer") or {}).get("text"), (detail.get("review") or {}).get("note"),
+        ])
+        for key, item in judgment["dimensions"].items():
+            status = {"MATCH": "通过", "MISMATCH": "未满足", "UNKNOWN": "待核验"}.get(item.get("status"))
+            checks.append([case_id, CHECK_LABELS.get(key, key), status, item.get("reason"), item.get("evidence")])
+
+
+def _save_workbook(wb, dest):
     for sheet in wb:
         sheet.freeze_panes = "A2"
         sheet.auto_filter.ref = sheet.dimensions
