@@ -5,13 +5,13 @@ import json
 import math
 import re
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal, ROUND_HALF_UP
 from html import escape
 from pathlib import Path
 
 from evaluator.evaluation_metrics import run_evaluation_metrics
 from evaluator.models import CaseContract
 from evaluator.normalizer import parse_number
-from evaluator.process_review import STATUS_LABELS as PROCESS_STEP_STATUSES
 from evaluator.process_review import review_from_process
 from evaluator.reconcile import align_rows
 from evaluator.report_evaluation import CHECK_LABELS
@@ -103,6 +103,11 @@ def tag(status, label=None):
 
 def disclosure(title, body):
     return f'<details><summary>{h(title)}</summary><div class="body">{body}</div></details>'
+
+
+def case_facts(facts):
+    items = (f'<div><dt>{label}</dt><dd>{content}</dd></div>' for label, content in facts)
+    return '<dl class="case-facts">' + "".join(items) + "</dl>"
 
 
 def table(headers, rows, css="", numeric_cols=()):
@@ -279,9 +284,67 @@ def differences_html(differences, measures):
     return table(["问题类型", "数据位置", "指标 / 字段", "回答值", "基准值", "标准化差值", "差异率", "说明 / 证据"], rows, "diff-table", (3, 4, 5, 6))
 
 
-def process_html(process, review, result, index):
+def timeline_duration(ms):
+    parsed = number(ms)
+    if parsed is None or parsed <= 0:
+        return "—"
+    precision = Decimal("0.1" if parsed >= 10000 else "0.01")
+    seconds = Decimal(parsed / 1000).quantize(precision, rounding=ROUND_HALF_UP)
+    return f"{seconds}秒"
+
+
+def timeline_entry_html(entry):
+    kind = entry.get("kind")
+    step = entry.get("step") or {}
+    timestamp = timeline_duration(entry.get("t_ms", step.get("t_ms")))
+    time_html = f'<span class="proc-t">{timestamp}</span>'
+    if kind in ("thought", "note"):
+        label = "推理" if kind == "thought" else "叙述"
+        return (
+            f'<li class="proc-item"><div class="proc-head">{time_html}<span class="proc-kind">{label}</span></div>'
+            f'<p class="preserve">{h(entry.get("text") or "")}</p></li>'
+        )
+
+    label = {"tool": "取数", "shell": "命令", "poll": "轮询"}.get(step.get("type"), "工具")
+    status = step.get("status") or "pending"
+    status_label = {"ok": "成功", "empty": "空结果", "error": "失败", "timeout": "超时",
+                    "pending": "未完成", "unknown": "未记录"}.get(status, status)
+    title = "、".join(str(code) for code in step.get("codes") or [] if code)
+    if not title:
+        action, command_line = step.get("action"), step.get("command_line")
+        title = f"process · {action}" if action else (command_line or "工具调用")[:60]
+
+    meta = []
+    if step.get("rows") is not None:
+        meta.append(f'{step["rows"]} 行')
+    if step.get("latency_ms") is not None:
+        meta.append(timeline_duration(step["latency_ms"]))
+    if step.get("exit_reason"):
+        meta.append(str(step["exit_reason"]))
+    meta_html = f'<span class="proc-meta">{h(" · ".join(meta))}</span>' if meta else ""
+
+    blocks = []
+    if step.get("params"):
+        params = "，".join(f"{key}={text(val)}" for key, val in step["params"].items())
+        blocks.append(f'<div class="proc-line"><span class="proc-key">参数</span>{h(params)}</div>')
+    if step.get("command"):
+        blocks.append(f'<details class="proc-command"><summary>查看命令</summary><pre>{h(step["command"])}</pre></details>')
+    if step.get("excerpt"):
+        blocks.append(f'<div class="proc-line"><span class="proc-key">输出摘录</span>{h(step["excerpt"])}</div>')
+    return (
+        f'<li class="proc-item proc-step" data-step-status="{h(status)}"><div class="proc-head">{time_html}'
+        f'<span class="proc-kind">{label}</span><strong>{h(title)}</strong>'
+        f'<span class="proc-badge">{h(status_label)}</span>{meta_html}</div>{"".join(blocks)}</li>'
+    )
+
+
+def process_html(process, review, result, index, events):
     heading = f'<section class="case-process" id="process-{index}"><h3>执行过程</h3>'
     if not process:
+        if isinstance(events, list) and events:
+            rows = [[timeline_duration(event.get("elapsed_ms")), h(event.get("type") or "")] for event in events[:80]]
+            note = '<p class="note">本题仅保存了事件类型与时刻。</p>'
+            return heading + disclosure("查看执行时间轴", note + table(["时刻", "事件"], rows, numeric_cols=(0,))) + "</section>"
         return heading + '<p class="note">本题未记录执行过程。</p></section>'
 
     summary = process.get("summary") or {}
@@ -296,36 +359,28 @@ def process_html(process, review, result, index):
         ("工具调用", f'{review["stats"]["tool_calls"]} 次'),
         ("过程评测", tag(verdict_status, verdict_label)),
     ]
-    overview = '<dl class="case-facts">' + "".join(f"<div><dt>{label}</dt><dd>{content}</dd></div>" for label, content in facts) + "</dl>"
+    overview = case_facts(facts)
 
-    # 离线报告只带结构化步骤摘要与问题标题，避免转发轨迹中的命令、参数或输出。
-    steps = process.get("steps") or [
-        item["step"] for item in process.get("timeline") or [] if item.get("kind") == "step"
+    entries = process.get("timeline") or [
+        {"kind": "step", "t_ms": step.get("t_ms"), "step": step} for step in process.get("steps") or []
     ]
-    rows = []
-    for sequence, step in enumerate(steps, start=1):
-        step_type = {"shell": "命令调用", "poll": "状态轮询"}.get(step.get("type"), "工具调用")
-        if step.get("calls") or step.get("codes"):
-            step_type = "取数调用"
-        rows.append([
-            str(sequence),
-            duration(step.get("t_ms")),
-            step_type,
-            PROCESS_STEP_STATUSES.get(step.get("status"), "未记录"),
-            duration(step.get("latency_ms")),
-            num4(number(step.get("rows"))),
-        ])
     warnings = ""
-    if process.get("truncated") or "TRACE_TRUNCATED" in (process.get("flags") or []) or review["stats"]["tool_calls"] > len(rows):
-        warnings = '<p class="notice">执行过程记录不完整，以下仅展示已保存的步骤。</p>'
-    timeline = table(["调用", "相对时间", "类型", "结果", "耗时", "返回行数"], rows, numeric_cols=(0, 1, 4, 5)) if rows else '<p class="note">未记录工具调用步骤。</p>'
+    step_count = sum(entry.get("kind") == "step" for entry in entries)
+    if process.get("truncated") or "TRACE_TRUNCATED" in (process.get("flags") or []) or review["stats"]["tool_calls"] > step_count:
+        warnings = '<p class="notice">执行过程记录不完整，以下仅展示已保存的条目。</p>'
+    timeline = '<p class="empty">本题没有记录到工具调用或推理摘要。</p>'
+    if entries:
+        limit = 120  # 与平台执行时间轴的展示上限一致。
+        timeline = '<ol class="proc-timeline">' + "".join(timeline_entry_html(entry) for entry in entries[:limit]) + '</ol>'
+        if len(entries) > limit:
+            timeline += f'<p class="note">仅显示前 {limit} 条，共 {len(entries)} 条。</p>'
     findings = []
     for finding in review["findings"]:
         calls = [match.group(0) for ref in finding["evidence"] if (match := re.match(r"第 [0-9]+ 次调用", ref))]
         location = f'（{"、".join(calls)}）' if calls else ""
         findings.append(f'<li>{h(finding["severity_label"])} · {h(finding["title"])}{location}</li>')
     findings_html = '<h4>过程异常</h4><ul class="formula">' + "".join(findings) + "</ul>" if findings else ""
-    detail = disclosure("查看关键步骤与过程异常", '<h4>执行时间轴</h4>' + timeline + findings_html)
+    detail = disclosure("查看执行时间轴", timeline + findings_html)
     return heading + overview + warnings + detail + "</section>"
 
 
@@ -355,12 +410,34 @@ def report_case_content(detail):
     )
 
 
+def technical_appendix(sql, artifact, timings, agent_latency):
+    facts = [
+        ("智能体完整响应", duration(timings.get("completed_ms", agent_latency))),
+        ("SQL 查询", duration(sql.get("latency_ms"))),
+        ("模型评估", duration(artifact.get("latency_ms"))),
+        ("评估模型", h(artifact.get("model"))),
+        ("提示词版本", h(artifact.get("prompt_version"))),
+        ("评估时间（北京时间）", h(local_time(artifact.get("created_at")))),
+    ]
+    content = (
+        case_facts(facts)
+        + '<p class="note">各阶段耗时独立记录，不能简单相加作为端到端耗时。</p>'
+        + '<h3>基准 SQL 与筛选参数</h3>'
+        + f'<pre>{h(sql.get("executed_sql") or sql.get("sql_template") or "未记录 SQL")}</pre>'
+        + f'<p class="preserve">{h(sql.get("params") or "未记录参数")}</p>'
+    )
+    if artifact.get("error"):
+        content += f'<p class="notice">评估错误：{h(artifact["error"])}</p>'
+    if artifact.get("validation_notes"):
+        content += f'<p class="preserve">数值复核说明：{h(artifact["validation_notes"])}</p>'
+    return disclosure("技术附录：取数条件与执行记录", content)
+
+
 def case_html(case, index, contract, process, process_review):
     item, detail, judgment = case
     result = detail.get("result") or item
     artifact = detail.get("llm_evaluation") or {}
     data = artifact.get("evaluation") or {}
-    differences = data.get("differences") or []
     review = detail.get("review") or {}
     final = judgment["final_verdict"]
     question = result.get("question") or contract.get("question") or item.get("question") or "未记录问题"
@@ -378,14 +455,6 @@ def case_html(case, index, contract, process, process_review):
                         '<div class="notice">尚无模型评估结果，不将历史比较数据视为当前评估结论。</div>')
     if data.get("needs_human_review"):
         warnings.append('<div class="notice">评估模型提示需要人工复核。</div>')
-    confidence = rate(judgment.get("confidence")) if judgment.get("confidence") is not None else "未记录"
-    timings = result.get("agent_timings") or item.get("agent_timings") or {}
-    technical = f'<dl class="case-facts"><div><dt>智能体完整响应</dt><dd>{duration(timings.get("completed_ms", result.get("agent_latency_ms")))}</dd></div><div><dt>SQL 查询</dt><dd>{duration(sql.get("latency_ms"))}</dd></div><div><dt>模型评估</dt><dd>{duration(artifact.get("latency_ms"))}</dd></div><div><dt>评估模型</dt><dd>{h(artifact.get("model"))}</dd></div><div><dt>提示词版本</dt><dd>{h(artifact.get("prompt_version"))}</dd></div><div><dt>评估时间（北京时间）</dt><dd>{h(local_time(artifact.get("created_at")))}</dd></div></dl><p class="note">各阶段耗时独立记录，不能简单相加作为端到端耗时。</p><h3>基准 SQL 与筛选参数</h3><pre>{h(sql.get("executed_sql") or sql.get("sql_template") or "未记录 SQL")}</pre><p class="preserve">{h(sql.get("params") or "未记录参数")}</p>'
-    if artifact.get("error"):
-        technical += f'<p class="notice">评估错误：{h(artifact["error"])}</p>'
-    if artifact.get("validation_notes"):
-        technical += f'<p class="preserve">数值复核说明：{h(artifact["validation_notes"])}</p>'
-    rechecks = "".join(disclosure(f'事后 SQL 补查 · {local_time(snapshot.get("finished_at"))}', f'<p class="note">仅供复核，不覆盖原评分基准。用途：{h(snapshot.get("note") or "未记录")}</p>' + sql_evidence(snapshot)) for snapshot in detail.get("sql_rechecks") or [])
     reason = judgment.get("reason_label") or ("尚无评估" if not judgment.get("has_evaluation") else "")
     summary_line = (
         f'<summary><span class="case-id">{h(item["case_id"])}</span>'
@@ -393,32 +462,41 @@ def case_html(case, index, contract, process, process_review):
         f'{tag(final)}'
         f'<span class="case-reason">{h(reason)}</span></summary>'
     )
+    raw_response = ((detail.get("agent_answer") or {}).get("raw") or {}).get("response")
+    events = raw_response.get("events") if isinstance(raw_response, dict) else None
+    process_section = process_html(process, process_review, result, index, events)
+    summary = f'<p class="preserve">{h(judgment.get("summary") or "未记录评估摘要")}</p>'
     if is_report:
-        return (
-            f'<details class="case" id="case-{index}" data-verdict="{h(final)}" data-case-detail>{summary_line}'
-            f'<div class="case-body">{"".join(warnings)}'
-            f'<p class="preserve">{h(judgment.get("summary") or "未记录评估摘要")}</p>'
-            + report_case_content(detail) + process_html(process, process_review, result, index)
-            + '</div></details>'
+        content = report_case_content(detail) + process_section
+    else:
+        differences = data.get("differences") or []
+        confidence = rate(judgment.get("confidence")) if judgment.get("confidence") is not None else "未记录"
+        timings = result.get("agent_timings") or item.get("agent_timings") or {}
+        rechecks = "".join(
+            disclosure(
+                f'事后 SQL 补查 · {local_time(snapshot.get("finished_at"))}',
+                f'<p class="note">仅供复核，不覆盖原评分基准。用途：{h(snapshot.get("note") or "未记录")}</p>'
+                + sql_evidence(snapshot),
+            )
+            for snapshot in detail.get("sql_rechecks") or []
         )
-    body = (
-        '<div class="case-body">'
-        + "".join(warnings)
-        + f'<p class="preserve">{h(judgment.get("summary") or "未记录评估摘要")}</p>'
-        + f'<p class="note">模型判断置信度：{confidence}；置信度不代表回答合格率。</p>'
-        + '<h3>回答 vs 标准值</h3>'
-        + comparison_html(contract, (detail.get("agent_answer") or {}).get("text"), sql)
-        + '<h3>七维核验</h3>'
-        + dimensions_html(judgment.get("dimensions") or {})
-        + f'<h3>已记录的 {len(differences)} 条差异</h3>'
-        + differences_html(differences, contract.get("measures") or {})
-        + '<p class="note">差值与差异率仅对完成标准化的数值错误计算。基准为零时不计算差异率，未标准化时显示“—”。明细数量仅统计已保存的差异记录，不按评估摘要推算异常数量。</p>'
-        + process_html(process, process_review, result, index)
-        + rechecks
-        + disclosure("技术附录：取数条件与执行记录", technical)
-        + '</div>'
+        content = (
+            f'<p class="note">模型判断置信度：{confidence}；置信度不代表回答合格率。</p>'
+            + '<h3>回答 vs 标准值</h3>'
+            + comparison_html(contract, (detail.get("agent_answer") or {}).get("text"), sql)
+            + '<h3>七维核验</h3>'
+            + dimensions_html(judgment.get("dimensions") or {})
+            + f'<h3>已记录的 {len(differences)} 条差异</h3>'
+            + differences_html(differences, contract.get("measures") or {})
+            + '<p class="note">差值与差异率仅对完成标准化的数值错误计算。基准为零时显示“—”，未标准化时显示“—”。明细数量仅统计已保存的差异记录，不按评估摘要推算异常数量。</p>'
+            + process_section
+            + rechecks
+            + technical_appendix(sql, artifact, timings, result.get("agent_latency_ms"))
+        )
+    return (
+        f'<details class="case" id="case-{index}" data-verdict="{h(final)}" data-case-detail>{summary_line}'
+        f'<div class="case-body">{"".join(warnings)}{summary}{content}</div></details>'
     )
-    return f'<details class="case" id="case-{index}" data-verdict="{h(final)}" data-case-detail>{summary_line}{body}</details>'
 
 
 REPORT_SCRIPT = r"""

@@ -12,16 +12,14 @@ import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from cli_eval.outdir import OUT as OUT_DIR
+from cli_eval.outdir import raw_dir
 
 CLI_DIR = Path(
     r"D:\WorkingSet\PythonProjects\深水工作\water-loss-agent\zs-water-loss-agent\tools\leakage-agent-cli"
 )
-RAW_DIR = OUT_DIR / "raw"  # 接口响应缓存，跨版本共用
 
 METRIC = "metric"      # data.data.list, pageNo 从 0 起
 DETAIL = "detail"      # data.data.result, pageNumber 从 1 起
-WRITE = "write"        # 不用于读取
 
 
 def _payload_data(payload: Dict[str, Any]) -> Dict[str, Any]:
@@ -34,7 +32,7 @@ def _payload_data(payload: Dict[str, Any]) -> Dict[str, Any]:
 def _cache_path(command: str, params: Dict[str, Any], page: int) -> Path:
     raw = json.dumps({"c": command, "p": params, "page": page}, ensure_ascii=False, sort_keys=True)
     digest = hashlib.sha1(raw.encode("utf-8")).hexdigest()[:16]
-    return RAW_DIR / f"{command}_{digest}.json"
+    return raw_dir() / f"{command}_{digest}.json"
 
 
 def invoke_raw(
@@ -47,7 +45,6 @@ def invoke_raw(
 ) -> Dict[str, Any]:
     """调用一次 CLI，返回解析后的 JSON；原始响应落盘。"""
     params = dict(params or {})
-    RAW_DIR.mkdir(parents=True, exist_ok=True)
     cache = _cache_path(command, params, page)
     if use_cache and cache.exists():
         return json.loads(cache.read_text(encoding="utf-8"))

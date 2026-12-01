@@ -97,11 +97,12 @@ def test_export_removes_duplicates_and_orders_cases_by_evaluation_sequence(tmp_p
     assert case_ids == ["CX-1", "CX-2", "CX-3"]
 
 
-def test_export_includes_safe_process_timeline(tmp_path, monkeypatch):
+def test_export_includes_detailed_process_timeline(tmp_path, monkeypatch):
     timeout_step = {
         "type": "shell", "t_ms": 500, "latency_ms": 9200, "status": "timeout",
-        "command": "PRIVATE_COMMAND", "params": {"authorization": "PRIVATE_PARAMETER"},
-        "excerpt": "PRIVATE_OUTPUT", "codes": ["PRIVATE_CODE"],
+        "command": "查询 <本月>", "params": {"范围": "龙华区"},
+        "excerpt": "<script>unsafe_output</script>", "codes": ["生产查询"],
+        "rows": 0, "exit_reason": "deadline",
     }
     normal = entry("CX-1", "QUALIFIED", process={
         "summary": {"completion_status": "completed"},
@@ -111,9 +112,14 @@ def test_export_includes_safe_process_timeline(tmp_path, monkeypatch):
     timeout = entry("CX-2", process={
         "summary": {"completion_status": "failed", "error": "PRIVATE_ERROR", "total_ms": 9700},
         "counts": {"tool_calls": 1, "timeout": 1},
-        "timeline": [{"kind": "step", "step": timeout_step}, {"kind": "thought", "text": "PRIVATE_THOUGHT"}],
+        "timeline": [
+            {"kind": "thought", "t_ms": 125, "text": "先确定查询范围"},
+            {"kind": "note", "t_ms": 343, "text": "开始查询\n覆盖本月"},
+            {"kind": "step", "t_ms": 500, "step": timeout_step},
+        ],
         "review": {"verdict": "PROCESS_HEALTHY"},
         "narrative": {"walk": ["PRIVATE_NARRATIVE"]},
+        "trace": [{"payload": "PRIVATE_RAW_TRACE"}],
         "truncated": True,
     })
     timeout["result"]["agent_timings"] = {"first_answer_ms": 220}
@@ -126,11 +132,29 @@ def test_export_includes_safe_process_timeline(tmp_path, monkeypatch):
     assert 'id="process-overview"' not in html
     assert 'id="process-1"><h3>执行过程</h3>' in html
     assert "1 次调用超时（第 1 次调用）" in html
-    assert "0.22 秒" in html and "0.50 秒" in html and "9.20 秒" in html and "9.70 秒" in html
+    assert "0.22 秒" in html and "9.70 秒" in html
+    assert "0.13秒" in html and "0.50秒" in html and "0 行 · 9.20秒 · deadline" in html
+    assert "查看执行时间轴" in html and "查看关键步骤与过程异常" not in html
+    assert html.index("先确定查询范围") < html.index("开始查询\n覆盖本月") < html.index("生产查询")
+    assert 'data-step-status="timeout"' in html
+    assert '<summary>查看命令</summary><pre>查询 &lt;本月&gt;</pre>' in html
+    assert "范围=龙华区" in html
+    assert "&lt;script&gt;unsafe_output&lt;/script&gt;" in html and "<script>unsafe_output</script>" not in html
+    assert "0.40秒" in html  # 兼容仅保存步骤的历史记录。
     assert "未发现明显过程问题" in html
     assert "执行过程记录不完整" in html
     assert "本题未记录执行过程" in html
     assert "PRIVATE_" not in html
+
+
+def test_export_falls_back_to_legacy_events(tmp_path):
+    item = entry(agent_answer={"raw": {"response": {"events": [
+        {"elapsed_ms": 34372.75, "type": "response.output_item.done", "payload": "PRIVATE_RAW_EVENT"},
+    ]}}})
+    html = build_report(ReportRepo(tmp_path, [item]), "r", [])
+    assert "查看执行时间轴" in html and "本题仅保存了事件类型与时刻" in html
+    assert "34.4秒" in html and "response.output_item.done" in html
+    assert "PRIVATE_RAW_EVENT" not in html
 
 
 def test_empty_batch_does_not_invent_zero_accuracy(tmp_path):

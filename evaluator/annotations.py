@@ -10,7 +10,6 @@ import argparse
 import csv
 import getpass
 import subprocess
-import sys
 import threading
 from datetime import datetime, timedelta, timezone
 from pathlib import Path

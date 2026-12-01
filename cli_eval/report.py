@@ -5,7 +5,6 @@ from __future__ import annotations
 import argparse
 import html
 import json
-from pathlib import Path
 from typing import Any, Dict, List, Sequence
 
 from cli_eval.outdir import list_versions, latest_version, use_date, version_dir

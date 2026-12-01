@@ -361,7 +361,6 @@ pre { white-space: pre-wrap; overflow-wrap: anywhere; }
 .sql-layout section, .log-columns section { min-width: 0; }
 /* 执行记录：过程概览 + 时间轴 */
 .proc-block { margin-bottom: 20px; }
-.proc-block > h3 { margin: 0 0 4px; }
 .proc-flags { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 6px; }
 .proc-flag { display: inline-block; padding: 2px 10px; border-radius: 999px; background: rgba(176, 58, 46, 0.1); color: var(--stamp-fail, #b03a2e); font-size: 12px; }
 .proc-timeline { list-style: none; margin: 10px 0 0; padding: 0 0 0 14px; border-left: 2px solid #dce3e5; }
@@ -388,7 +387,6 @@ pre { white-space: pre-wrap; overflow-wrap: anywhere; }
 /* 执行记录两段式：一、智能体执行；二、SQL 查询与核验 */
 .proc-part { margin-bottom: 28px; }
 .proc-part-title { margin: 0 0 12px; padding-bottom: 6px; border-bottom: 1px solid #dce3e5; font-size: 19px; }
-.proc-block { margin-bottom: 20px; }
 .proc-block > h4 { margin: 0 0 2px; font-size: 16px; font-weight: 600; color: #596367; }
 .proc-headline { display: flex; align-items: center; gap: 10px; margin: 8px 0 10px; font-size: 13px; }
 .proc-result { padding: 2px 10px; border-radius: 4px; font-weight: 600; }

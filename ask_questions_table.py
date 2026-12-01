@@ -26,7 +26,6 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from openpyxl import Workbook
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
-from openpyxl.utils import get_column_letter
 
 from evaluator.diagnostic_request import (
     diagnostic_stream_client, fetch_history, read_diagnostic_request, wait_until_idle,

@@ -39,7 +39,6 @@ __all__ = [
     "apply_reconciliation",
 ]
 
-PARTIAL_SUPPORT_CODES = {"MISSING_FIELD", "MISSING_ROW"}
 HARD_MISMATCH_DIMENSIONS = {"period", "scope", "grain", "unit_caliber", "numeric_accuracy"}
 LLM_FAILURE_CODES = {"LLM_CALL_FAILED", "LLM_RESPONSE_INVALID", "LLM_INPUT_TOO_LARGE"}
 # 程序复核后仍然一票否决的根因：期间、粒度、单位、口径错，数字对得再齐也不算合格。

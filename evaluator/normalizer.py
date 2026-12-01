@@ -200,17 +200,6 @@ def value_scale_rule(spec: Optional[MeasureSpec]) -> str:
     }.get(spec.value_scale, "按契约单位比较")
 
 
-def tolerance_rule(spec: Optional[MeasureSpec]) -> str:
-    if spec is None:
-        return "完全一致"
-    if spec.tolerance.kind == "exact" or spec.value_scale == "count":
-        return "完全一致"
-    if spec.tolerance.kind == "rel":
-        floor = f"，绝对下限{spec.tolerance.abs_floor:g}" if spec.tolerance.abs_floor else ""
-        return f"相对误差≤{spec.tolerance.eps:g}{floor}"
-    return f"绝对差≤{spec.tolerance.eps:g}"
-
-
 def values_close(expected: Optional[float], actual: Optional[float], spec: Optional[MeasureSpec]) -> Tuple[bool, Optional[float], str]:
     if expected is None or actual is None:
         return expected is None and actual is None, None, "exact"

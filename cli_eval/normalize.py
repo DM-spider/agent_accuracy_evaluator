@@ -3,10 +3,9 @@
 from __future__ import annotations
 
 import json
-import math
 import re
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence
 
 EVAL_ROOT = Path(__file__).resolve().parent.parent
 ALIAS_FILE = EVAL_ROOT / "config" / "organization_aliases.json"
@@ -54,13 +53,6 @@ def key_text(value: Any) -> str:
     if isinstance(value, float) and value.is_integer():
         value = int(value)
     return re.sub(r"\s+", "", str(value)).strip().lower()
-
-
-def period_of(row: Dict[str, Any]) -> str:
-    for key in ("periodPoint", "businessyearmonth", "warndate", "create_time"):
-        if key in row and row[key] not in (None, ""):
-            return str(row[key])[:10] if key in ("warndate", "create_time") else str(row[key])
-    return ""
 
 
 def values_close(expected: Optional[float], actual: Optional[float], tolerance: Dict[str, Any]) -> bool:
@@ -149,32 +141,6 @@ def compare_rows(
                     "message": f"「{expected_key}」{field}: 标准 {exp_val} / CLI {act_val}",
                 })
     return diffs
-
-
-def compare_detail(
-    actual_rows: Sequence[Dict[str, Any]],
-    expected: Dict[str, Any],
-    *,
-    actual_key: str,
-    actual_value: str,
-    actual_org: str = "dimensionValue",
-    expected_org: str = "组织",
-) -> List[Dict[str, Any]]:
-    """兼容旧调用：单字段、按组织比较。"""
-    return compare_rows(
-        actual_rows,
-        expected.get("rows", []),
-        key_actual=actual_org,
-        key_expected=expected_org,
-        fields=[
-            {
-                "expected": spec["key"],
-                "actual": actual_value,
-                "tolerance": spec.get("tolerance", {}),
-            }
-            for spec in expected.get("value_fields", [])
-        ],
-    )
 
 
 def compare_stat(actual: Dict[str, Any], expected: Dict[str, Any]) -> List[Dict[str, Any]]:

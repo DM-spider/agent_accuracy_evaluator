@@ -15,11 +15,10 @@ import re
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from evaluator.aliases import _norm, canonical_metric, dimension_aliases, organization_aliases
-from evaluator.answer_extract import extract_blocks
+from evaluator.answer_extract import extract_blocks, table_blocks
 from evaluator.models import CaseContract, MeasureSpec
 from evaluator.normalizer import is_empty, parse_number, relaxed_tolerance, values_close
 
-SEPARATOR_RE = re.compile(r"^\s*\|?[\s:\-|]+\|?\s*$")
 PERIOD_DIM_RE = re.compile(r"月份|期数|期间|period|ym|年月", re.I)
 ORG_DIM_RE = re.compile(r"组织|单位|分公司|部门|水司|org", re.I)
 AGGREGATE_KEYS = {"合计", "总计", "集团合计", "整体", "环水集团", "环水集团(整体)", "全部", "全集团", "集团整体"}
@@ -38,18 +37,9 @@ def clean_cell(raw: Any) -> str:
     return text.strip()
 
 
-def split_row(line: str) -> List[str]:
-    body = line.strip()
-    if body.startswith("|"):
-        body = body[1:]
-    if body.endswith("|"):
-        body = body[:-1]
-    return [clean_cell(cell) for cell in body.split("|")]
-
-
 def parse_tables(text: str) -> List[Dict[str, Any]]:
-    """抽取回答中的全部 Markdown 表格，按出现顺序返回（保留旧接口）。"""
-    blocks = [block for block in extract_blocks(text) if block.get("kind") == "table"]
+    """从回答提取表头与数据行。"""
+    blocks = table_blocks(extract_blocks(text))
     return [{"header": [clean_cell(cell) for cell in block["header"]],
              "rows": [[clean_cell(cell) for cell in row] for row in block["rows"]]} for block in blocks]
 

@@ -106,10 +106,6 @@ def fmt(value: Any, digits: int = 4) -> str:
     return str(value)
 
 
-def summarize_rows(rows: Sequence[Dict[str, Any]], fields: Sequence[str], limit: int = 5) -> List[Dict[str, Any]]:
-    return [{k: r.get(k) for k in fields} for r in rows[:limit]]
-
-
 def result(
     case_id: str,
     status: str,
