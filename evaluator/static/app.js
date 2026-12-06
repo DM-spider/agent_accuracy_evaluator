@@ -413,17 +413,30 @@ async function refreshPlatformStatus() {
 
 async function refreshPlatformCaptcha() {
   if (captchaLoading || !platformState?.password_login_available) return;
+  const image = document.getElementById("workbench-captcha");
+  const code = document.getElementById("workbench-vcode");
   captchaLoading = true;
   loginChallengeId = null;
+  image.removeAttribute("src");
+  code.value = "";
   paintPlatformStatus();
   try {
     const challenge = await api("/api/platform/auth/captcha");
     loginChallengeId = challenge.challenge_id;
-    document.getElementById("workbench-captcha").src = challenge.image;
-    document.getElementById("workbench-vcode").value = "";
+    image.src = challenge.image;
   } finally {
     captchaLoading = false;
     paintPlatformStatus();
+  }
+}
+
+async function showPlatformCaptcha() {
+  const errorBox = document.getElementById("platform-error");
+  errorBox.textContent = "";
+  try {
+    await refreshPlatformCaptcha();
+  } catch (error) {
+    errorBox.textContent = error.message;
   }
 }
 
@@ -517,11 +530,14 @@ async function createPlatformSession() {
   }
 }
 
-async function renderIndex() {
+async function renderPlatformControls() {
   await refreshPlatformStatus();
   if (platformState?.password_login_available && !platformState.connected && !loginChallengeId) {
-    await refreshPlatformCaptcha();
+    await showPlatformCaptcha();
   }
+}
+
+async function renderHealth() {
   const health = await api("/api/health");
   document.getElementById("health").innerHTML = `
     <div class="grid metrics">
@@ -530,6 +546,9 @@ async function renderIndex() {
       <div><div class="label">数据库 / 智能体</div><strong>${health.database}</strong> / ${health.agent}</div>
       <div><div class="label">评估 LLM</div><strong>${health.evaluator_llm || "—"}</strong></div>
     </div>`;
+}
+
+async function renderRunList() {
   const data = await api("/api/runs");
   const box = document.getElementById("run-list");
   const runs = Array.isArray(data.runs) ? data.runs : [];
@@ -545,6 +564,20 @@ async function renderIndex() {
     }).join("")
   }</tbody></table>`;
   box.querySelectorAll("tr.clickable").forEach(tr => tr.addEventListener("click", () => location.href = "/runs/" + tr.dataset.id));
+}
+
+function renderIndex() {
+  return Promise.all([
+    renderPlatformControls().catch(error => {
+      document.getElementById("platform-error").textContent = error.message;
+    }),
+    renderHealth().catch(error => {
+      document.getElementById("health").textContent = `无法加载服务状态：${error.message}`;
+    }),
+    renderRunList().catch(error => {
+      document.getElementById("run-list").innerHTML = `<div class="empty">无法加载历史批次：${escapeHtml(error.message)}</div>`;
+    })
+  ]);
 }
 
 function openDialog() {
@@ -671,6 +704,19 @@ function adhocQuestionList() {
   const raw = document.getElementById("adhoc-text").value.split(/\r?\n/).map(item => item.trim()).filter(Boolean);
   return [...new Set(raw)];
 }
+
+const waterLossQuestions = [
+  "龙华水务10月高漏耗小区数相较于9月新增了哪些?按照布龙运营中心、龙华运营中心、观澜运营中心分别列表统计",
+  "宝安10月高漏耗小区数相较于9月新增了哪些?按照多个运营中心分别列表统计生成宝安分公司的产销差报告",
+  ...["宝安分公司", "龙华分公司", "集团公司"].flatMap(scope => [
+    "①给当月产销差率、当月供水量、售水量、产销差量",
+    "②按集团15%口径筛高漏耗小区，给数量、合计漏水量和完整明细",
+    "③把上述小区与同月物理漏损预警、夜间小流预警按dmaid关联，给条数、连续天数、处置状态（上述小区指按集团15%口径筛出的高漏耗小区）",
+    "④关联同期维修工单，给工单数、状态、是否销单（关联对象为按集团15%口径筛出的高漏耗小区）",
+    "⑤预警持续但无工单闭环的判为疑似处置不彻底，未达15%但有持续物理预警且夜间流量超限又无工单的判为疑似隐藏暗漏",
+    "⑥单列数据缺口，不得由无工单直接判定存在暗漏。"
+  ].map(question => `以${scope}2026年8月为范围：${question}`))
+];
 
 async function startRun() {
   const button = document.getElementById("confirm");
@@ -1266,19 +1312,15 @@ document.addEventListener("DOMContentLoaded", () => {
     document.getElementById("scope").value = "sequential10";
     document.getElementById("scope").onchange = applyCreateRunUi;
     applyCreateRunUi();
+    document.getElementById("load-water-loss-questions").onclick = () => {
+      const input = document.getElementById("adhoc-text");
+      input.value = [...new Set([...adhocQuestionList(), ...waterLossQuestions])].join("\n");
+    };
     document.getElementById("platform-login").onsubmit = event => {
       loginWorkbenchAccount(event).catch(() => {});
     };
-    document.getElementById("workbench-captcha").onclick = () => {
-      refreshPlatformCaptcha().catch(error => {
-        document.getElementById("platform-error").textContent = error.message;
-      });
-    };
-    document.getElementById("workbench-captcha-refresh").onclick = () => {
-      refreshPlatformCaptcha().catch(error => {
-        document.getElementById("platform-error").textContent = error.message;
-      });
-    };
+    document.getElementById("workbench-captcha").onclick = showPlatformCaptcha;
+    document.getElementById("workbench-captcha-refresh").onclick = showPlatformCaptcha;
     document.getElementById("workbench-logout").onclick = () => platformAction(logoutWorkbenchAccount);
     document.getElementById("new-platform-session").onclick = () => platformAction(createPlatformSession);
     document.getElementById("confirm-idle").onclick = () => {
@@ -1294,15 +1336,11 @@ document.addEventListener("DOMContentLoaded", () => {
     document.getElementById("new-run").onclick = openDialog;
     document.getElementById("cancel").onclick = closeDialog;
     document.getElementById("confirm").onclick = startRun;
-    renderIndex().catch(err => {
-      document.getElementById("run-list").innerHTML = `<div class="empty">无法加载：${escapeHtml(err.message)}</div>`;
-    });
+    renderIndex();
     window.addEventListener("pageshow", event => {
       if (event.persisted) {
         platformBusy = false;
-        renderIndex().catch(error => {
-          document.getElementById("platform-error").textContent = error.message;
-        });
+        renderIndex();
       }
     });
   }
