@@ -20,6 +20,8 @@ WORKBENCH_ORIGIN = "https://ileak.sz-water.com.cn"
 WORKBENCH_REFERER = WORKBENCH_ORIGIN + "/szleakage-workspace/"
 WORKBENCH_REDIRECT_URI = WORKBENCH_REFERER
 WORKBENCH_TEMPLATE = "883759097477976064"
+SECONDARY_WORKBENCH_REFERER = WORKBENCH_ORIGIN + "/workspace/"
+SECONDARY_WORKBENCH_REDIRECT_URI = SECONDARY_WORKBENCH_REFERER
 LOGIN_CONFIG_PATH = "/pbc/usercenter/auth/public/dict"
 CAPTCHA_PATH = "/pbc/usercenter/auth/public/static/verify-code.gif"
 PASSWORD_LOGIN_PATH = "/pbc/usercenter/auth/public/login"
@@ -27,10 +29,203 @@ AUTHORIZE_URL_PATH = "/cc-control/api/public/usercenter-authorize-url"
 OAUTH_AUTHORIZE_PATH = "/pbc/usercenter/auth/user/oauth/authorize"
 AUTH_CODE_LOGIN_PATH = "/cc-control/api/public/login"
 AUTH_COOKIE = "evaluator_workbench"
+SECONDARY_AUTH_COOKIE = "evaluator_workbench_b"
 CHALLENGE_TTL = 300
 AUTH_TTL = 8 * 3600
 PERSISTENCE_FILE = "workbench_login.json"
+SAVED_CREDENTIALS_FILE = "workbench_saved_accounts.json"
 CAPTCHA_MAX_BYTES = 256_000
+
+
+@dataclass(frozen=True)
+class PlatformSlotConfig:
+    slot: str
+    label: str
+    origin: str
+    referer: str
+    redirect_uri: str
+    default_template_id: str
+    supports_template_selection: bool
+    cookie_name: str
+
+
+PLATFORM_SLOTS: dict[str, PlatformSlotConfig] = {
+    "primary": PlatformSlotConfig(
+        slot="primary",
+        label="智能体 A（漏损工作台）",
+        origin=WORKBENCH_ORIGIN,
+        referer=WORKBENCH_REFERER,
+        redirect_uri=WORKBENCH_REDIRECT_URI,
+        default_template_id=WORKBENCH_TEMPLATE,
+        supports_template_selection=False,
+        cookie_name=AUTH_COOKIE,
+    ),
+    "secondary": PlatformSlotConfig(
+        slot="secondary",
+        label="智能体 B（通用工作空间）",
+        origin=WORKBENCH_ORIGIN,
+        referer=SECONDARY_WORKBENCH_REFERER,
+        redirect_uri=SECONDARY_WORKBENCH_REDIRECT_URI,
+        default_template_id="",
+        supports_template_selection=True,
+        cookie_name=SECONDARY_AUTH_COOKIE,
+    ),
+}
+
+
+def normalize_slot(slot: str | None) -> str:
+    if slot is None:
+        return "primary"
+    if isinstance(slot, str):
+        normalized = slot.strip().lower()
+        if normalized in ("", "primary", "a"):
+            return "primary"
+        if normalized in ("secondary", "b"):
+            return "secondary"
+    raise ValueError(f"unknown platform slot: {slot}")
+
+
+def slot_config(slot: str | None) -> PlatformSlotConfig:
+    return PLATFORM_SLOTS[normalize_slot(slot)]
+
+
+class SavedCredentialStore:
+    """Persist per-slot workbench account credentials and template preferences locally."""
+
+    def __init__(self, path: Path | str | None = None):
+        self.path = Path(path) if path is not None else None
+        self._lock = threading.Lock()
+        self._slots: dict[str, dict] = {}
+        self._load()
+
+    def __repr__(self) -> str:
+        with self._lock:
+            slot_names = sorted(self._slots)
+        return f"SavedCredentialStore(path={self.path!r}, slots={slot_names!r})"
+
+    def _load(self) -> None:
+        if self.path is None:
+            return
+        try:
+            payload = json.loads(self.path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return
+        raw_slots = payload.get("slots") if isinstance(payload, dict) else None
+        if not isinstance(raw_slots, dict):
+            return
+        loaded: dict[str, dict] = {}
+        for raw_slot, entry in raw_slots.items():
+            try:
+                slot_key = normalize_slot(raw_slot)
+            except ValueError:
+                continue
+            if not isinstance(entry, dict):
+                continue
+            account = entry.get("account")
+            password = entry.get("password")
+            template_id = entry.get("selected_template_id")
+            template_name = entry.get("selected_template_name")
+            updated_at = entry.get("updated_at")
+            loaded[slot_key] = {
+                "account": account.strip() if isinstance(account, str) else "",
+                "password": password if isinstance(password, str) else "",
+                "selected_template_id": template_id.strip() if isinstance(template_id, str) else "",
+                "selected_template_name": template_name.strip() if isinstance(template_name, str) else "",
+                "updated_at": float(updated_at) if isinstance(updated_at, (int, float)) else 0.0,
+            }
+        with self._lock:
+            self._slots = loaded
+
+    def _persist_locked(self) -> None:
+        if self.path is None:
+            return
+        payload = {"version": 1, "slots": dict(self._slots)}
+        temporary = self.path.with_name(self.path.name + ".tmp")
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            encoded = json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
+            fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(encoded)
+            os.chmod(temporary, 0o600)
+            os.replace(temporary, self.path)
+        except OSError:
+            try:
+                temporary.unlink()
+            except OSError:
+                pass
+
+    def save_credentials(self, slot: str, account: str, password: str) -> None:
+        slot_key = normalize_slot(slot)
+        clean_account = account.strip() if isinstance(account, str) else ""
+        if not clean_account or not isinstance(password, str) or not password:
+            return
+        with self._lock:
+            existing = self._slots.get(slot_key, {})
+            self._slots[slot_key] = {
+                "account": clean_account,
+                "password": password,
+                "selected_template_id": str(existing.get("selected_template_id") or ""),
+                "selected_template_name": str(existing.get("selected_template_name") or ""),
+                "updated_at": time.time(),
+            }
+            self._persist_locked()
+
+    def get_password(self, slot: str, account: str) -> str:
+        slot_key = normalize_slot(slot)
+        clean_account = account.strip() if isinstance(account, str) else ""
+        if not clean_account:
+            return ""
+        with self._lock:
+            entry = self._slots.get(slot_key)
+            if not entry:
+                return ""
+            if entry.get("account") == clean_account and isinstance(entry.get("password"), str):
+                return entry["password"]
+            return ""
+
+    def public_info(self, slot: str) -> dict:
+        slot_key = normalize_slot(slot)
+        with self._lock:
+            entry = dict(self._slots.get(slot_key) or {})
+        account = str(entry.get("account") or "")
+        has_saved_password = bool(account and entry.get("password"))
+        return {
+            "account": account,
+            "has_saved_password": has_saved_password,
+            "selected_template_id": str(entry.get("selected_template_id") or ""),
+            "selected_template_name": str(entry.get("selected_template_name") or ""),
+        }
+
+    def save_selected_template(self, slot: str, template_id: str, template_name: str = "") -> None:
+        slot_key = normalize_slot(slot)
+        clean_id = template_id.strip() if isinstance(template_id, str) else ""
+        clean_name = template_name.strip() if isinstance(template_name, str) else ""
+        with self._lock:
+            existing = self._slots.get(slot_key, {})
+            self._slots[slot_key] = {
+                "account": str(existing.get("account") or ""),
+                "password": str(existing.get("password") or ""),
+                "selected_template_id": clean_id,
+                "selected_template_name": clean_name,
+                "updated_at": time.time(),
+            }
+            self._persist_locked()
+
+    def clear_credentials(self, slot: str) -> None:
+        slot_key = normalize_slot(slot)
+        with self._lock:
+            existing = self._slots.get(slot_key)
+            if not existing:
+                return
+            self._slots[slot_key] = {
+                "account": "",
+                "password": "",
+                "selected_template_id": str(existing.get("selected_template_id") or ""),
+                "selected_template_name": str(existing.get("selected_template_name") or ""),
+                "updated_at": time.time(),
+            }
+            self._persist_locked()
 
 # 平台登录页在前端脚本中保留的默认公钥。公开配置未返回 modulus 时使用同一把公钥。
 DEFAULT_PUBLIC_MODULUS = (
@@ -80,12 +275,12 @@ def _organization_id(data):
     )
 
 
-def _query_parameters(url):
+def _query_parameters(url, expected_origin=WORKBENCH_ORIGIN):
     if not isinstance(url, str) or not 0 < len(url) <= 8192:
         raise WorkbenchAuthError("业务平台返回的授权地址无效")
     parts = urlsplit(url)
     origin = f"{parts.scheme}://{parts.netloc}"
-    if origin != WORKBENCH_ORIGIN:
+    if origin != expected_origin:
         raise WorkbenchAuthError("业务平台返回了非预期的授权地址")
     query = parts.query
     if not query and "?" in parts.fragment:
@@ -139,7 +334,25 @@ class WorkbenchIdentity:
 
 
 class WorkbenchAuthorization:
-    def __init__(self, *, trust_env=False, transport=None, sessions_path=None, ttl_seconds=AUTH_TTL):
+    def __init__(
+        self,
+        *,
+        trust_env=False,
+        transport=None,
+        sessions_path=None,
+        ttl_seconds=AUTH_TTL,
+        slot="primary",
+        origin=None,
+        referer=None,
+        redirect_uri=None,
+        credential_store=None,
+    ):
+        config = slot_config(slot)
+        self.slot = config.slot
+        self.origin = origin or config.origin
+        self.referer = referer or config.referer
+        self.redirect_uri = redirect_uri or config.redirect_uri
+        self.credential_store = credential_store
         self._challenges: dict[str, tuple[float, str]] = {}
         self._sessions: dict[str, tuple[float, WorkbenchIdentity]] = {}
         self._lock = threading.Lock()
@@ -148,6 +361,24 @@ class WorkbenchAuthorization:
         self.ttl_seconds = int(ttl_seconds)
         self.sessions_path = Path(sessions_path) if sessions_path else None
         self._load_persisted()
+
+    def saved_account_info(self) -> dict:
+        if self.credential_store is None:
+            return {
+                "account": "",
+                "has_saved_password": False,
+                "selected_template_id": "",
+                "selected_template_name": "",
+            }
+        return self.credential_store.public_info(self.slot)
+
+    def save_selected_template(self, template_id: str, template_name: str = "") -> None:
+        if self.credential_store is not None:
+            self.credential_store.save_selected_template(self.slot, template_id, template_name)
+
+    def clear_saved_credentials(self) -> None:
+        if self.credential_store is not None:
+            self.credential_store.clear_credentials(self.slot)
 
     def _client(self):
         return httpx.Client(timeout=8, follow_redirects=False, trust_env=self.trust_env, transport=self.transport)
@@ -165,7 +396,7 @@ class WorkbenchAuthorization:
         try:
             with self._client() as client:
                 response = client.get(
-                    WORKBENCH_ORIGIN + path,
+                    self.origin + path,
                     params=params,
                     headers={"Accept": "application/json, text/plain, */*", "Content-Type": "application/json"},
                 )
@@ -277,11 +508,11 @@ class WorkbenchAuthorization:
         try:
             with self._client() as client:
                 response = client.get(
-                    WORKBENCH_ORIGIN + CAPTCHA_PATH,
+                    self.origin + CAPTCHA_PATH,
                     params={"t": int(time.time() * 1000), "vid": verification_id},
                     headers={
                         "Accept": "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8",
-                        "Referer": WORKBENCH_ORIGIN + "/pbc/usercenter/auth/web/",
+                        "Referer": self.origin + "/pbc/usercenter/auth/web/",
                     },
                 )
                 response.raise_for_status()
@@ -337,7 +568,7 @@ class WorkbenchAuthorization:
 
     def _post_identity_json(self, client, path, headers, body):
         try:
-            response = client.post(WORKBENCH_ORIGIN + path, headers=headers, json=body)
+            response = client.post(self.origin + path, headers=headers, json=body)
             payload = response.json()
             if not response.is_success:
                 raise ValueError("authorization request failed")
@@ -351,17 +582,17 @@ class WorkbenchAuthorization:
                 "Accept": "application/json, text/plain, */*",
                 "Content-Type": "application/json",
                 "x-session-id": account.credential,
-                "Origin": WORKBENCH_ORIGIN,
-                "Referer": WORKBENCH_REFERER,
+                "Origin": self.origin,
+                "Referer": self.referer,
             }
             authorize_data = self._post_identity_json(
                 client,
                 AUTHORIZE_URL_PATH,
                 headers,
-                {"redirectUri": WORKBENCH_REDIRECT_URI},
+                {"redirectUri": self.redirect_uri},
             )
             authorize_url = authorize_data.get("authorizeUrl")
-            params = _query_parameters(authorize_url)
+            params = _query_parameters(authorize_url, expected_origin=self.origin)
             client_id = params.get("clientId") or params.get("client_id")
             response_type = params.get("responseType") or params.get("response_type")
             redirect_uri = params.get("redirectUri") or params.get("redirect_uri")
@@ -390,7 +621,7 @@ class WorkbenchAuthorization:
                 ),
                 "",
             )
-            auth_code = _query_parameters(callback_url).get("code")
+            auth_code = _query_parameters(callback_url, expected_origin=self.origin).get("code")
             if not auth_code:
                 raise WorkbenchAuthError("业务平台授权响应缺少授权码")
 
@@ -411,27 +642,46 @@ class WorkbenchAuthorization:
                 status=502,
             ) from None
 
-    def password_login(self, challenge_id, account, password, verification_code):
+    def password_login(
+        self,
+        challenge_id,
+        account,
+        password,
+        verification_code,
+        *,
+        use_saved_password=False,
+        remember_credentials=True,
+    ):
         verification_id = self._consume_challenge(challenge_id)
-        if (not isinstance(account, str) or not 0 < len(account.strip()) <= 128
-                or not isinstance(password, str) or not 0 < len(password) <= 512
-                or not isinstance(verification_code, str) or not 0 < len(verification_code.strip()) <= 12
-                or any(ord(char) < 32 for char in account + password + verification_code)):
+        if password is None and use_saved_password:
+            password = ""
+        if (not isinstance(account, str) or not isinstance(password, str)
+                or not isinstance(verification_code, str)):
+            raise WorkbenchAuthError("请输入有效的账号、密码和验证码", code="platform_login_invalid", status=400)
+        clean_account = account.strip()
+        clean_code = verification_code.strip()
+        effective_password = password
+        if effective_password == "" and self.credential_store is not None and clean_account:
+            effective_password = self.credential_store.get_password(self.slot, clean_account)
+        if (not 0 < len(clean_account) <= 128
+                or not 0 < len(effective_password) <= 512
+                or not 0 < len(clean_code) <= 12
+                or any(ord(char) < 32 for char in account + effective_password + verification_code)):
             raise WorkbenchAuthError("请输入有效的账号、密码和验证码", code="platform_login_invalid", status=400)
         modulus, exponent = self._login_public_key()
-        encrypted_password = rsa_pkcs1_encrypt(password, modulus, exponent)
+        encrypted_password = rsa_pkcs1_encrypt(effective_password, modulus, exponent)
         body = {
             "mode": "PASSWORD",
             "passwordLoginParam": {
-                "mobile": account.strip(),
+                "mobile": clean_account,
                 "userPassword": encrypted_password,
                 "vid": verification_id,
-                "vcode": verification_code.strip(),
+                "vcode": clean_code,
             },
         }
         with self._client() as client:
             try:
-                response = client.post(WORKBENCH_ORIGIN + PASSWORD_LOGIN_PATH, json=body)
+                response = client.post(self.origin + PASSWORD_LOGIN_PATH, json=body)
                 payload = response.json()
             except (httpx.HTTPError, ValueError):
                 raise WorkbenchAuthError("业务平台登录服务暂时不可用") from None
@@ -455,6 +705,8 @@ class WorkbenchAuthorization:
                 identity = authenticated.with_organization(_organization_id(auth_data))
             else:
                 identity = self._resolve_organization(client, authenticated)
+        if remember_credentials and self.credential_store is not None:
+            self.credential_store.save_credentials(self.slot, clean_account, effective_password)
         return self._remember_identity(identity)
 
     def logout(self, key):

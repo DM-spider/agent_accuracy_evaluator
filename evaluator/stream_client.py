@@ -140,7 +140,7 @@ class StreamAgentClient:
             trust_env=bool(options.get("trust_env", False)),
         )
 
-    def __init__(self, *, session_id: str, task_id: str, template_id: str, org_id: str,
+    def __init__(self, *, session_id: str, task_id: str, template_id: str = "", org_id: str,
                  login_session: str, task_name: str = "", url: str = STREAM_URL,
                  origin: str = "", referer: str = "", payload: dict | None = None,
                  model_code: str = "",
@@ -158,7 +158,7 @@ class StreamAgentClient:
         self.model_code = str(model_code or "").strip()
         self.session_id = session_id
         self.task_id = task_id
-        self.template_id = template_id
+        self.template_id = str(template_id or "").strip()
         self.org_id = org_id
         self.login_session = login_session
         self.task_name = task_name
@@ -180,7 +180,7 @@ class StreamAgentClient:
 
     def ready_to_ask(self):
         return bool((self.session_id or self.on_session_created)
-                    and all((self.task_id, self.template_id, self.org_id, self.login_session)))
+                    and all((self.task_id, self.org_id, self.login_session)))
 
     def close(self):
         pass
@@ -226,8 +226,11 @@ class StreamAgentClient:
         answer = AgentAnswer(case_id=case.case_id, question=case.question, http_url=self.url,
                              http_status=0, completion_status="unknown")
         body = dict(self.payload)
-        body.update(sessionId=self.session_id, taskId=self.task_id, templateId=self.template_id,
-                    message=case.question)
+        body.update(sessionId=self.session_id, taskId=self.task_id, message=case.question)
+        if self.template_id:
+            body["templateId"] = self.template_id
+        else:
+            body.pop("templateId", None)
         if self.task_name:
             body["taskName"] = self.task_name
         if self.model_code:
