@@ -67,12 +67,22 @@ def _average(values):
     return round(sum(measured) / len(measured), 2) if measured else None
 
 
-def _side_completed(status, answer_payload):
-    if status in {"failed", "timeout", "uncertain", "not_sent", "cancelled", "interrupted", "unknown"}:
+def dual_side_completed(status, answer_payload):
+    failed_statuses = {"failed", "timeout", "uncertain", "not_sent", "cancelled", "interrupted", "unknown"}
+    if status in failed_statuses:
         return False
     if answer_payload is not None:
+        raw_resp = ((answer_payload.get("raw") or {}).get("response") or {})
+        if isinstance(raw_resp, dict):
+            if raw_resp.get("error"):
+                return False
+            if raw_resp.get("completion_status") in failed_statuses:
+                return False
         return bool(str(answer_payload.get("text") or "").strip())
     return status == "completed"
+
+
+_side_completed = dual_side_completed
 
 
 def _dual_dimension_counts(judgments):

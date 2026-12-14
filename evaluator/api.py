@@ -23,6 +23,7 @@ from evaluator.adhoc import (
 from evaluator.agent_client import client_from_settings
 from evaluator.contract_loader import load_contracts
 from evaluator.dual_evaluation import dual_case_judgment
+from evaluator.evaluation_metrics import dual_side_completed
 from evaluator.exporter import export_html, export_json, export_xlsx
 from evaluator.golden_loader import business_verified_ids, merge_golden
 from evaluator.llm_client import LlmEvaluator
@@ -217,9 +218,13 @@ def _platform_connection(st, request, slot: str = "primary", template_id: Option
     )
 
 
-def _test_session(st, connection, ref):
+def _test_session(st, connection, ref, *, allow_owner_match: bool = False):
     session = st["repo"].get_platform_session(ref.hex)
-    if not session or not session["task_id"] or session["profile_id"] != connection.profile_id:
+    if not session or not session["task_id"]:
+        _error("platform_session_not_found", "测试会话不存在或尚未就绪，请新建测试会话", 404)
+    same_profile = session["profile_id"] == connection.profile_id
+    same_owner = bool(allow_owner_match and session.get("owner_key") and session["owner_key"] == connection.owner_key)
+    if not (same_profile or same_owner):
         _error("platform_session_not_found", "测试会话不存在或尚未就绪，请新建测试会话", 404)
     return session
 
@@ -505,11 +510,7 @@ def _is_dual_run(run: Optional[Dict[str, Any]], detail: Optional[Dict[str, Any]]
 
 
 def _dual_side_completed(status: Any, answer_payload: Optional[Dict[str, Any]]) -> bool:
-    if status in {"failed", "timeout", "uncertain", "not_sent", "cancelled", "interrupted", "unknown"}:
-        return False
-    if answer_payload is not None:
-        return bool(str(answer_payload.get("text") or "").strip())
-    return status == "completed"
+    return dual_side_completed(status, answer_payload)
 
 
 @router.post("/api/runs")
@@ -792,8 +793,8 @@ def create_run(body: CreateRunBody, request: Request = None) -> Dict[str, Any]:
             try:
                 orch.start_run(ctx, case_ids, include_non_numeric=True if dual_run else not body.numeric_only)
                 if dual_run:
-                    completed_a = not (getattr(client, "uncertain", False) or orch.session_blocked_a)
-                    completed_b = not (getattr(client_b, "uncertain", False) or orch.session_blocked_b)
+                    completed_a = not getattr(client, "uncertain", orch.session_blocked_a)
+                    completed_b = not getattr(client_b, "uncertain", orch.session_blocked_b)
                 else:
                     completed_a = not getattr(client, "uncertain", orch.session_blocked)
             except Exception:
@@ -881,12 +882,16 @@ def _slot_status(
             template_id=effective_template,
             slot=slot,
         )
-        sessions = st["repo"].list_platform_sessions(connection.profile_id)
+        sessions = st["repo"].list_platform_sessions_for_owner(connection.profile_id, connection.owner_key)
         target = target_ref.hex if target_ref is not None else None
         for session in sessions:
             guard = _session_guard(st, session)
             blocked = guard.blocked()
-            if session["ref"] == target and not session.get("retired"):
+            if (
+                session["ref"] == target
+                and session["profile_id"] == connection.profile_id
+                and not session.get("retired")
+            ):
                 selected = {
                     "ref": target,
                     "task_id": session["task_id"],
@@ -1008,7 +1013,7 @@ def create_platform_session(body: CreatePlatformSessionBody, request: Request):
                 }
             _error("platform_creation_unconfirmed", "上一次任务创建结果待确认，请新建测试会话", 409)
         try:
-            if not repo.reserve_platform_session(ref, connection.profile_id):
+            if not repo.reserve_platform_session(ref, connection.profile_id, owner_key=connection.owner_key):
                 _error("platform_creation_duplicate", "测试会话标识已存在，请重试", 409)
             task_id = connection.create_task()
         except PlatformSessionError as exc:
@@ -1051,7 +1056,7 @@ def confirm_session_idle(body: ConfirmIdleBody, request: Request):
     try:
         st = state()
         connection = _platform_connection(st, request, slot=resolved_slot, template_id=body.template_id)
-        session = _test_session(st, connection, body.session_ref)
+        session = _test_session(st, connection, body.session_ref, allow_owner_match=True)
         guard = _session_guard(st, session)
         if guard.blocked():
             if guard.run_id() != body.run_id:
@@ -1084,6 +1089,13 @@ def get_run(run_id: str) -> Dict[str, Any]:
         if session_binding.get("secondary_ref"):
             session_b = st["repo"].get_platform_session(session_binding["secondary_ref"])
             ps_info["secondary_session_id"] = session_b["session_id"] if session_b else None
+            run["secondary_platform_session"] = {
+                "ref": session_binding["secondary_ref"],
+                "name": f"测评-{session_binding['secondary_ref'][:8]}",
+                "task_id": session_binding.get("secondary_task_id") or (session_b["task_id"] if session_b else None),
+                "session_id": session_b["session_id"] if session_b else None,
+                "template_id": session_binding.get("secondary_template_id", ""),
+            }
         run["platform_session"] = ps_info
     from evaluator.evaluation_metrics import run_evaluation_metrics
     metrics = run_evaluation_metrics(st["repo"], run_id, list(_contracts_by_id(st).values()))

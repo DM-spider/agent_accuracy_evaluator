@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 
 from openpyxl import Workbook
+from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
 
 from evaluator.contract_loader import load_contracts
 from evaluator.dual_evaluation import (
@@ -172,19 +173,35 @@ def export_xlsx(repo: Repository, run_id: str, dest: Path) -> Path:
     return _save_workbook(wb, dest)
 
 
+EXCEL_MAX_CELL_CHARS = 32767
+
+
+def _sanitize_excel_text(text: str) -> str:
+    cleaned = ILLEGAL_CHARACTERS_RE.sub("", text)
+    if len(cleaned) > EXCEL_MAX_CELL_CHARS:
+        cleaned = cleaned[: EXCEL_MAX_CELL_CHARS - 7] + "...(截断)"
+    return cleaned
+
+
 def _cell_value(value):
-    if value is None or isinstance(value, (str, int, float, bool)):
+    if value is None or isinstance(value, (int, float, bool)):
         return value
-    return json.dumps(value, ensure_ascii=False, default=str)
+    if isinstance(value, str):
+        return _sanitize_excel_text(value)
+    return _sanitize_excel_text(json.dumps(value, ensure_ascii=False, default=str))
+
+
+def _append_safe(ws, values):
+    ws.append([_cell_value(v) for v in values])
 
 
 def _write_dual_sheets(wb, repo, run_id, evaluation):
     dual = evaluation.get("dual") or {}
     winner_counts = dual.get("winner_counts") or {}
     overview = wb.active
-    overview.append(["批次", run_id])
-    overview.append(["智能体 A", dual.get("agent_a_name") or "智能体 A"])
-    overview.append(["智能体 B", dual.get("agent_b_name") or "智能体 B"])
+    _append_safe(overview, ["批次", run_id])
+    _append_safe(overview, ["智能体 A", dual.get("agent_a_name") or "智能体 A"])
+    _append_safe(overview, ["智能体 B", dual.get("agent_b_name") or "智能体 B"])
     overview.append(["计划题数", evaluation.get("total_questions")])
     overview.append(["双边完成率", dual.get("both_completed_rate")])
     overview.append(["一致率", dual.get("consistency_rate")])
@@ -236,7 +253,7 @@ def _write_dual_sheets(wb, repo, run_id, evaluation):
         latency_b = item.get("agent_b_latency_ms") if item.get("agent_b_latency_ms") is not None else result.get("agent_b_latency_ms")
         note = (detail.get("review") or {}).get("note") or item.get("review_note") or ""
 
-        compare_ws.append([
+        _append_safe(compare_ws, [
             case_id,
             question,
             judgment.get("final_verdict"),
@@ -255,7 +272,7 @@ def _write_dual_sheets(wb, repo, run_id, evaluation):
         dimensions = judgment.get("dimensions") or {}
         for dim_key, dim_label in DUAL_DIMENSIONS.items():
             entry = dimensions.get(dim_key) or {}
-            dims_ws.append([
+            _append_safe(dims_ws, [
                 case_id,
                 dim_label,
                 status_labels.get(entry.get("status"), entry.get("status") or ""),
@@ -266,17 +283,17 @@ def _write_dual_sheets(wb, repo, run_id, evaluation):
         dual_eval = detail.get("dual_evaluation") or {}
         eval_body = dual_eval.get("evaluation") if isinstance(dual_eval.get("evaluation"), dict) else dual_eval
         for diff in (eval_body.get("differences") or []) if isinstance(eval_body, dict) else []:
-            diffs_ws.append([
+            _append_safe(diffs_ws, [
                 case_id,
                 diff.get("type") or "",
                 diff.get("severity") or "",
                 diff.get("field") or "",
-                _cell_value(diff.get("agent_a_value")),
-                _cell_value(diff.get("agent_b_value")),
+                diff.get("agent_a_value"),
+                diff.get("agent_b_value"),
                 diff.get("explanation") or "",
             ])
 
-        answers_ws.append([
+        _append_safe(answers_ws, [
             case_id,
             question,
             (detail.get("agent_answer") or {}).get("text") or "",

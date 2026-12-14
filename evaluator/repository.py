@@ -78,6 +78,7 @@ CREATE TABLE IF NOT EXISTS llm_evaluations (
 CREATE TABLE IF NOT EXISTS platform_sessions (
     ref TEXT PRIMARY KEY,
     profile_id TEXT NOT NULL,
+    owner_key TEXT,
     session_id TEXT UNIQUE,
     task_id TEXT,
     task_name TEXT,
@@ -101,7 +102,7 @@ class Repository:
         self._init()
 
     def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.db_path)
+        conn = sqlite3.connect(self.db_path, timeout=15.0)
         conn.row_factory = sqlite3.Row
         return conn
 
@@ -120,6 +121,9 @@ class Repository:
         session_cols = {row[1] for row in conn.execute("PRAGMA table_info(platform_sessions)")}
         if "retired" not in session_cols:
             conn.execute("ALTER TABLE platform_sessions ADD COLUMN retired INTEGER NOT NULL DEFAULT 0")
+        if "owner_key" not in session_cols:
+            conn.execute("ALTER TABLE platform_sessions ADD COLUMN owner_key TEXT")
+            session_cols.add("owner_key")
         session_schema = conn.execute(
             "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'platform_sessions'"
         ).fetchone()[0]
@@ -129,6 +133,7 @@ class Repository:
                 """CREATE TABLE platform_sessions (
                     ref TEXT PRIMARY KEY,
                     profile_id TEXT NOT NULL,
+                    owner_key TEXT,
                     session_id TEXT UNIQUE,
                     task_id TEXT,
                     task_name TEXT,
@@ -137,12 +142,13 @@ class Repository:
                 )"""
             )
             task_name_source = "space_name" if "space_name" in session_cols else "NULL"
+            owner_key_source = "owner_key" if "owner_key" in session_cols else "NULL"
             retired_source = "CASE WHEN space_name IS NOT NULL THEN 1 ELSE retired END" \
                 if "space_name" in session_cols else "retired"
             conn.execute(
                 f"""INSERT INTO platform_sessions
-                    (ref, profile_id, session_id, task_id, task_name, retired, created_at)
-                    SELECT ref, profile_id, session_id, task_id,
+                    (ref, profile_id, owner_key, session_id, task_id, task_name, retired, created_at)
+                    SELECT ref, profile_id, {owner_key_source}, session_id, task_id,
                            {task_name_source}, {retired_source}, created_at
                     FROM platform_sessions_old"""
             )
@@ -154,13 +160,13 @@ class Repository:
                WHERE task_name = '个人空间' OR task_name LIKE '[个人空间]%'"""
         )
 
-    def reserve_platform_session(self, ref: str, profile_id: str) -> bool:
+    def reserve_platform_session(self, ref: str, profile_id: str, owner_key: Optional[str] = None) -> bool:
         with self._connect() as conn:
             return conn.execute(
                 """INSERT OR IGNORE INTO platform_sessions
-                   (ref, profile_id, created_at)
-                   VALUES (?, ?, ?)""",
-                (ref, profile_id, _now()),
+                   (ref, profile_id, owner_key, created_at)
+                   VALUES (?, ?, ?, ?)""",
+                (ref, profile_id, owner_key, _now()),
             ).rowcount == 1
 
     def finish_platform_session(self, ref: str, task_id: str) -> None:
@@ -198,6 +204,25 @@ class Repository:
                                    WHERE task_id IS NOT NULL AND retired = 0 AND profile_id = ?
                                    ORDER BY created_at DESC""",
                                 (profile_id,))
+            return [dict(row) for row in rows]
+
+    def list_platform_sessions_for_owner(self, profile_id: str, owner_key: Optional[str] = None) -> List[Dict[str, Any]]:
+        with self._connect() as conn:
+            if owner_key:
+                rows = conn.execute(
+                    """SELECT * FROM platform_sessions
+                       WHERE task_id IS NOT NULL AND retired = 0
+                         AND (profile_id = ? OR owner_key = ?)
+                       ORDER BY created_at DESC""",
+                    (profile_id, owner_key),
+                )
+            else:
+                rows = conn.execute(
+                    """SELECT * FROM platform_sessions
+                       WHERE task_id IS NOT NULL AND retired = 0 AND profile_id = ?
+                       ORDER BY created_at DESC""",
+                    (profile_id,),
+                )
             return [dict(row) for row in rows]
 
     def run_dir(self, run_id: str) -> Path:
@@ -430,7 +455,7 @@ class Repository:
                 result = json.loads(result_path.read_text(encoding="utf-8"))
                 for key in ("turn_index", "completion_status", "agent_timings", "alignment"):
                     item[key] = result.get(key)
-                for key in ("agent_b_latency_ms", "agent_b_completion_status", "agent_b_timings"):
+                for key in ("agent_b_latency_ms", "agent_b_retries", "agent_b_completion_status", "agent_b_timings"):
                     if key in result:
                         item[key] = result.get(key)
             note = notes.get(item["case_id"])

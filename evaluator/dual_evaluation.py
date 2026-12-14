@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -437,11 +438,13 @@ def coerce_dual_payload(data: Any) -> Dict[str, Any]:
     out["consistency"] = consistency if consistency in DUAL_CONSISTENCY_LEVELS else "UNKNOWN"
 
     raw_conf = out.get("confidence")
-    if raw_conf is None:
+    if raw_conf is None or isinstance(raw_conf, bool):
         confidence = 0.8
     else:
         try:
             confidence = float(raw_conf)
+            if not math.isfinite(confidence):
+                confidence = 0.5
         except (TypeError, ValueError):
             confidence = 0.5
     out["confidence"] = min(1.0, max(0.0, confidence))
@@ -597,7 +600,7 @@ def _single_side_win(
         else:
             dims[key] = DualDimensionResult(
                 status="NA",
-                winner=winner_side,
+                winner="UNKNOWN",
                 reason=f"{loser_name} 未能完成作答，无法逐项比较",
             )
     diff = DualDifference(
@@ -745,6 +748,7 @@ def evaluate_dual_answers(
         result = result.model_copy(
             update={
                 "winner": DUAL_UNEVALUABLE,
+                "consistency": "UNKNOWN",
                 "needs_human_review": True,
                 "summary": f"评估置信度（{result.confidence:.2f}）低于阈值（{min_confidence:.2f}），转为无法评估，需人工复核。{extra}",
             }

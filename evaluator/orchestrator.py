@@ -425,10 +425,14 @@ class Orchestrator:
                 return client.ask(contract, run_context)
             return client.ask(contract, run_context)
         except Exception as exc:
+            err_msg = f"{type(exc).__name__}: {exc}"
+            secret = getattr(client, "login_session", "")
+            if isinstance(secret, str) and secret:
+                err_msg = err_msg.replace(secret, "[REDACTED]")
             return AgentAnswer(
                 case_id=contract.case_id,
                 question=contract.question,
-                error=f"{type(exc).__name__}: {exc}",
+                error=err_msg[:500],
                 completion_status="failed",
             )
 
@@ -490,8 +494,12 @@ class Orchestrator:
 
         if answer_a and answer_a.error:
             logs["agent_a_error"] = answer_a.error
+        elif not send_a:
+            logs["agent_a_error"] = "SESSION_BLOCKED: previous turn did not complete"
         if answer_b and answer_b.error:
             logs["agent_b_error"] = answer_b.error
+        elif not send_b:
+            logs["agent_b_error"] = "SESSION_BLOCKED: previous turn did not complete"
 
         self._set_case_phase(run_context, contract, "evaluating")
         agent_a_name = run_context.agent_name or "智能体 A"

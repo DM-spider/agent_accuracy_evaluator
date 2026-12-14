@@ -356,6 +356,7 @@ class WorkbenchAuthorization:
         self._challenges: dict[str, tuple[float, str]] = {}
         self._sessions: dict[str, tuple[float, WorkbenchIdentity]] = {}
         self._lock = threading.Lock()
+        self._persist_lock = threading.Lock()
         self.trust_env = trust_env
         self.transport = transport
         self.ttl_seconds = int(ttl_seconds)
@@ -453,34 +454,38 @@ class WorkbenchAuthorization:
     def _persist(self):
         if self.sessions_path is None:
             return
-        now = time.monotonic()
-        with self._lock:
-            entries = [
-                {
-                    "key": key,
-                    "expires_in": round(expiry - now, 3),
-                    "identity": {
-                        "user_id": identity.user_id,
-                        "org_id": identity.org_id,
-                        "account_name": identity.account_name,
-                        "credential": identity.credential,
-                    },
-                }
-                for key, (expiry, identity) in self._sessions.items()
-                if expiry > now
-            ]
-        payload = {"version": 1, "saved_at": time.time(), "sessions": entries}
-        temporary = self.sessions_path.with_name(self.sessions_path.name + ".tmp")
-        try:
-            self.sessions_path.parent.mkdir(parents=True, exist_ok=True)
-            temporary.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
-            os.chmod(temporary, 0o600)
-            os.replace(temporary, self.sessions_path)
-        except OSError:
+        with self._persist_lock:
+            now = time.monotonic()
+            with self._lock:
+                entries = [
+                    {
+                        "key": key,
+                        "expires_in": round(expiry - now, 3),
+                        "identity": {
+                            "user_id": identity.user_id,
+                            "org_id": identity.org_id,
+                            "account_name": identity.account_name,
+                            "credential": identity.credential,
+                        },
+                    }
+                    for key, (expiry, identity) in self._sessions.items()
+                    if expiry > now
+                ]
+            payload = {"version": 1, "saved_at": time.time(), "sessions": entries}
+            temporary = self.sessions_path.with_name(self.sessions_path.name + ".tmp")
             try:
-                temporary.unlink()
+                self.sessions_path.parent.mkdir(parents=True, exist_ok=True)
+                encoded = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+                fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                with os.fdopen(fd, "wb") as handle:
+                    handle.write(encoded)
+                os.chmod(temporary, 0o600)
+                os.replace(temporary, self.sessions_path)
             except OSError:
-                pass
+                try:
+                    temporary.unlink()
+                except OSError:
+                    pass
 
     def restore(self):
         """Return the newest still-valid session so a lost browser cookie can resume."""

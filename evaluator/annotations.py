@@ -15,8 +15,13 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
+from evaluator.dual_evaluation import DUAL_DIMENSIONS
 from evaluator.models import REQUIRED_DIMENSIONS
 from evaluator.paths import TOOL_ROOT
+
+ALLOWED_ANNOTATION_DIMENSIONS: Tuple[str, ...] = tuple(
+    dict.fromkeys((*REQUIRED_DIMENSIONS, *DUAL_DIMENSIONS.keys()))
+)
 
 ANNOTATION_DIR = TOOL_ROOT / "annotations"
 ANNOTATION_FILE = ANNOTATION_DIR / "annotations.csv"
@@ -82,9 +87,9 @@ def system_user() -> str:
 
 
 def normalize_dimensions(values: Optional[Iterable[str]]) -> List[str]:
-    """只保留七维内的取值，去重并保持固定顺序。"""
+    """保留单智能体七维与双智能体六维内的合法取值，去重并保持固定顺序。"""
     wanted = {str(value).strip() for value in (values or []) if str(value or "").strip()}
-    return [key for key in REQUIRED_DIMENSIONS if key in wanted]
+    return [key for key in ALLOWED_ANNOTATION_DIMENSIONS if key in wanted]
 
 
 def validate_reason(value: Optional[str]) -> str:
