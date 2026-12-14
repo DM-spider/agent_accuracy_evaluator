@@ -3,6 +3,13 @@ from __future__ import annotations
 
 from typing import Any, Dict, Optional
 
+from evaluator.dual_evaluation import (
+    DUAL_A_WIN,
+    DUAL_B_WIN,
+    DUAL_BOTH_POOR,
+    DUAL_TIE_CONSISTENT,
+    normalize_dual_manual_verdict,
+)
 from evaluator.models import DimensionStatus, REQUIRED_DIMENSIONS
 from evaluator.report_evaluation import ISSUES as REPORT_ISSUES
 
@@ -72,7 +79,9 @@ def _evaluation_data(evaluation: Any) -> Optional[Dict[str, Any]]:
     return None
 
 
-def normalize_manual_verdict(value: Any) -> Optional[str]:
+def normalize_manual_verdict(value: Any, *, run_mode: str = "sql_benchmark") -> Optional[str]:
+    if run_mode == "dual_agent":
+        return normalize_dual_manual_verdict(value)
     if value is None:
         return None
     text = str(value).strip().upper()
@@ -167,6 +176,30 @@ def dimension_counts(judgments) -> Dict[str, Dict[str, Any]]:
 
 
 def headline_from_metrics(metrics: Dict[str, Any]) -> Dict[str, Any]:
+    if metrics.get("run_mode") == "dual_agent" or metrics.get("dual"):
+        dual = metrics.get("dual") or {}
+        winner_counts = dual.get("winner_counts") or {}
+        final = metrics.get("final") or {}
+        assessability = metrics.get("assessability") or {}
+        return {
+            "run_mode": "dual_agent",
+            "pass_rate": final.get("pass_rate"),
+            "accuracy": dual.get("consistency_rate"),
+            "assessability": assessability.get("rate"),
+            "threshold": metrics.get("threshold"),
+            "generated_questions": final.get("generated_questions"),
+            "qualified_questions": winner_counts.get(DUAL_TIE_CONSISTENT, 0),
+            "partial_questions": 0,
+            "evaluable_questions": assessability.get("evaluable_questions"),
+            "total_questions": metrics.get("total_questions"),
+            "consistency_rate": dual.get("consistency_rate"),
+            "a_win_rate": dual.get("a_win_rate"),
+            "b_win_rate": dual.get("b_win_rate"),
+            "a_win": winner_counts.get(DUAL_A_WIN, 0),
+            "b_win": winner_counts.get(DUAL_B_WIN, 0),
+            "tie_consistent": winner_counts.get(DUAL_TIE_CONSISTENT, 0),
+            "both_poor": winner_counts.get(DUAL_BOTH_POOR, 0),
+        }
     quality = metrics.get("report") or metrics.get("numeric") or {}
     return {
         "pass_rate": (metrics.get("final") or {}).get("pass_rate"),

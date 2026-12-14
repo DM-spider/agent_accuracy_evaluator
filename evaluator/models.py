@@ -228,6 +228,8 @@ class RunContext(BaseModel):
     agent_name: str = "water-loss-agent"
     consistency_threshold: float = 0.6
     latest_periods: Dict[str, int] = Field(default_factory=dict)
+    run_mode: str = "sql_benchmark"
+    secondary_agent_name: str = ""
 
 
 class CaseMetrics(BaseModel):
@@ -409,6 +411,10 @@ class CaseResult(BaseModel):
     completion_status: str = "not_sent"
     agent_timings: Dict[str, Any] = Field(default_factory=dict)
     alignment: Dict[str, Any] = Field(default_factory=dict)
+    agent_b_latency_ms: int = 0
+    agent_b_retries: int = 0
+    agent_b_completion_status: str = ""
+    agent_b_timings: Dict[str, Any] = Field(default_factory=dict)
 
 
 class SceneStats(BaseModel):
@@ -452,3 +458,5 @@ class RunSummary(BaseModel):
     progress_total: int = 0
     consistency_threshold: float = 0.6
     timing_summary: Dict[str, Any] = Field(default_factory=dict)
+    run_mode: str = "sql_benchmark"
+    secondary_agent_name: str = ""

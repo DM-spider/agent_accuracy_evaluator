@@ -242,8 +242,11 @@ class Repository:
         out = []
         for row in rows:
             item = dict(row)
+            summary = json.loads(item["summary_json"]) if item.get("summary_json") else {}
             if item.get("summary_json"):
-                item["summary"] = json.loads(item["summary_json"])
+                item["summary"] = summary
+            item["run_mode"] = summary.get("run_mode", "sql_benchmark")
+            item["secondary_agent_name"] = summary.get("secondary_agent_name", "")
             out.append(item)
         return out
 
@@ -254,6 +257,8 @@ class Repository:
             return None
         data = dict(row)
         data["summary"] = json.loads(data["summary_json"]) if data.get("summary_json") else {}
+        data["run_mode"] = data["summary"].get("run_mode", "sql_benchmark")
+        data["secondary_agent_name"] = data["summary"].get("secondary_agent_name", "")
         return data
 
     def save_case(
@@ -267,21 +272,39 @@ class Repository:
         logs: Any = None,
         process_payload: Any = None,
         report_evaluation: Any = None,
+        agent_b_text: str = "",
+        agent_b_raw: Any = None,
+        process_b_payload: Any = None,
+        dual_evaluation: Any = None,
     ) -> None:
         case_dir = self.run_dir(run_id) / "cases" / result.case_id
         case_dir.mkdir(parents=True, exist_ok=True)
         if agent_text or agent_raw is not None:
             payload = {"text": agent_text, "raw": agent_raw}
             (case_dir / "agent_answer.json").write_text(json.dumps(payload, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
+        if agent_b_text or agent_b_raw is not None:
+            payload_b = {"text": agent_b_text, "raw": agent_b_raw}
+            (case_dir / "agent_b_answer.json").write_text(json.dumps(payload_b, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
         if sql_payload is not None:
             (case_dir / "sql_snapshot.json").write_text(json.dumps(sql_payload, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
         if logs is not None:
             (case_dir / "logs.json").write_text(json.dumps(logs, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
         if process_payload is not None:
             self._save_process(case_dir, process_payload)
+        if process_b_payload is not None:
+            self._save_process(case_dir, process_b_payload, process_name="process_b.json", trace_name="trace_b.jsonl")
         if report_evaluation is not None:
             (case_dir / "report_evaluation.json").write_text(
                 json.dumps(report_evaluation, ensure_ascii=False, indent=2), encoding="utf-8"
+            )
+        if dual_evaluation is not None:
+            dual_payload = (
+                dual_evaluation.model_dump(mode="json")
+                if hasattr(dual_evaluation, "model_dump")
+                else dual_evaluation
+            )
+            (case_dir / "dual_evaluation.json").write_text(
+                json.dumps(dual_payload, ensure_ascii=False, indent=2, default=str), encoding="utf-8"
             )
         (case_dir / "result.json").write_text(result.model_dump_json(indent=2), encoding="utf-8")
 
@@ -306,16 +329,23 @@ class Repository:
                 ),
             )
 
-    def _save_process(self, case_dir: Path, payload: Dict[str, Any]) -> None:
+    def _save_process(
+        self,
+        case_dir: Path,
+        payload: Dict[str, Any],
+        *,
+        process_name: str = "process.json",
+        trace_name: str = "trace.jsonl",
+    ) -> None:
         """过程明细单独落盘：原始轨迹写 jsonl，展示用归一化结果写 process.json。"""
         trace = payload.get("trace") or []
-        (case_dir / "process.json").write_text(
+        (case_dir / process_name).write_text(
             json.dumps(process_for_disk(payload), ensure_ascii=False, indent=2, default=str),
             encoding="utf-8",
         )
         if trace:
             lines = [json.dumps(item, ensure_ascii=False, default=str) for item in trace]
-            (case_dir / "trace.jsonl").write_text("\n".join(lines) + "\n", encoding="utf-8")
+            (case_dir / trace_name).write_text("\n".join(lines) + "\n", encoding="utf-8")
 
     def save_llm_evaluation(self, run_id: str, case_id: str, artifact: LlmEvaluationArtifact) -> str:
         """写入唯一权威的 llm_evaluation.json；覆盖前归档旧版本。"""
@@ -400,6 +430,9 @@ class Repository:
                 result = json.loads(result_path.read_text(encoding="utf-8"))
                 for key in ("turn_index", "completion_status", "agent_timings", "alignment"):
                     item[key] = result.get(key)
+                for key in ("agent_b_latency_ms", "agent_b_completion_status", "agent_b_timings"):
+                    if key in result:
+                        item[key] = result.get(key)
             note = notes.get(item["case_id"])
             if note:
                 item["reviewed"] = bool(note["reviewed"])
@@ -419,15 +452,16 @@ class Repository:
         case_dir = self.run_dir(run_id) / "cases" / case_id
         detail = dict(cases[case_id])
         detail["sql_rechecks"] = [json.loads(p.read_text(encoding="utf-8")) for p in sorted((case_dir / "sql_rechecks").glob("*.json"))]
-        for name in ("result.json", "agent_answer.json", "sql_snapshot.json", "llm_evaluation.json",
-                     "report_evaluation.json", "logs.json", "process.json"):
+        for name in ("result.json", "agent_answer.json", "agent_b_answer.json", "sql_snapshot.json",
+                     "llm_evaluation.json", "report_evaluation.json", "dual_evaluation.json",
+                     "logs.json", "process.json", "process_b.json"):
             path = case_dir / name
             key = name.replace(".json", "")
             if path.exists():
                 payload = json.loads(path.read_text(encoding="utf-8"))
                 if name == "llm_evaluation.json" and isinstance(payload, dict):
                     payload.pop("raw_response", None)
-                if name == "process.json" and isinstance(payload, dict) and "tool_covered_ms" not in payload:
+                if name in {"process.json", "process_b.json"} and isinstance(payload, dict) and "tool_covered_ms" not in payload:
                     add_timeline_timing(payload)
                 detail[key] = payload
         with self._connect() as conn:
