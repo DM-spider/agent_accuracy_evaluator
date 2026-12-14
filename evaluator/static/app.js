@@ -710,6 +710,7 @@ const slotUi = {
 
 let platformState = null;
 let platformBusy = false;
+let platformStatusSeq = 0;
 let currentRunMode = "sql_benchmark";
 let currentSingleSlot = "primary";
 let agentBNameDirty = false;
@@ -799,14 +800,15 @@ function syncSingleAgentNameInput() {
 
 function canOpenNewRun() {
   if (!platformState || !platformStatusMatchesBackend(platformState)) return false;
-  if (!platformState.enabled) return true;
+  if (!platformState.enabled) return currentRunMode !== "report";
   if (currentRunMode === "dual_agent") return slotConnected("primary") || slotConnected("secondary");
   return slotConnected(activeEvaluationSlot());
 }
 
 function canSubmitRun() {
-  if (!platformState) return false;
-  if (!platformState.enabled) return true;
+  if (!platformState || !platformStatusMatchesBackend(platformState) || platformState.active
+      || platformBusy || slotUi.primary.busy || slotUi.secondary.busy) return false;
+  if (!platformState.enabled) return currentRunMode !== "report";
   if (currentRunMode === "dual_agent") return slotConnected("primary") && slotConnected("secondary");
   return slotConnected(activeEvaluationSlot());
 }
@@ -853,6 +855,11 @@ function updateModeSwitchUi() {
     const active = btn.dataset.runMode === currentRunMode;
     btn.classList.toggle("is-active", active);
     btn.setAttribute("aria-checked", String(active));
+  });
+  document.querySelectorAll("[data-home-mode], [data-run-mode], [data-single-slot]").forEach(btn => {
+    const mode = btn.dataset.homeMode || btn.dataset.runMode;
+    btn.disabled = runSubmitting || (mode === "report" && platformState?.enabled === false)
+      || (mode === "dual_agent" && platformState?.enabled && !platformState.slots?.secondary);
   });
   const slotSwitch = document.getElementById("single-slot-switch");
   const hint = document.getElementById("single-slot-hint");
@@ -970,8 +977,8 @@ function paintSecondaryTemplateUi() {
   row.hidden = !show;
   if (!show) return;
 
-  select.disabled = platformBusy || ui.busy || ui.templatesLoading || Boolean(platformState?.active);
-  if (refreshBtn) refreshBtn.disabled = platformBusy || ui.busy || ui.templatesLoading || Boolean(platformState?.active);
+  select.disabled = runSubmitting || platformBusy || ui.busy || ui.templatesLoading || Boolean(platformState?.active);
+  if (refreshBtn) refreshBtn.disabled = runSubmitting || platformBusy || ui.busy || ui.templatesLoading || Boolean(platformState?.active);
 
   if (note) {
     if (ui.templatesLoading) {
@@ -1037,7 +1044,7 @@ function paintSlotStatus(slot) {
     }
   }
 
-  let sessionLabel = "请先新建测试会话";
+  let sessionLabel = "开始评测时自动准备测试会话";
   if (selected) {
     const stateLabel = blocked ? "状态待确认" : selected.awaiting_first_question ? "任务已创建，待首问" : "会话就绪";
     sessionLabel = `${platformSessionLabel(selected.ref)} · ${stateLabel}`;
@@ -1124,7 +1131,7 @@ function paintPlatformStatus() {
 async function loadSecondaryTemplates(force = false) {
   const secondary = getSlotState("secondary");
   const ui = slotUi.secondary;
-  if (!platformState?.enabled || !secondary?.connected || secondary.supports_template_selection === false) return;
+  if (!platformState?.enabled || !slotVisible("secondary") || !secondary?.connected || secondary.supports_template_selection === false) return;
   const accountKey = secondary.account_name || "__connected__";
   if (!force && (ui.templatesLoading || ui.templatesLoadedFor === accountKey)) return;
 
@@ -1133,11 +1140,10 @@ async function loadSecondaryTemplates(force = false) {
   paintSecondaryTemplateUi();
   try {
     const data = await api("/api/platform/templates?slot=secondary");
+    if (getSlotState("secondary") !== secondary) return;
     const templates = Array.isArray(data.templates) ? data.templates : [];
     ui.templates = templates;
     ui.templatesLoadedFor = accountKey;
-    ui.selectedTemplateId = data.selected_template_id || "";
-    ui.selectedTemplateName = data.selected_template_name || "";
 
     const select = slotEl("secondary", "templateSelect");
     if (select) {
@@ -1158,10 +1164,16 @@ async function loadSecondaryTemplates(force = false) {
     }
     syncSingleAgentNameInput();
   } catch (error) {
+    if (getSlotState("secondary") !== secondary) return;
+    if (error.code === "platform_auth_expired") {
+      await refreshPlatformStatus().catch(() => {});
+      await ensureVisibleCaptchas();
+    }
     if (errorBox) errorBox.textContent = `获取智能体列表失败：${error.message}`;
   } finally {
     ui.templatesLoading = false;
     paintSecondaryTemplateUi();
+    if (getSlotState("secondary") !== secondary) loadSecondaryTemplates();
   }
 }
 
@@ -1203,20 +1215,29 @@ async function selectSecondaryTemplate() {
 }
 
 async function refreshPlatformStatus() {
+  const seq = ++platformStatusSeq;
   const params = new URLSearchParams();
   const primaryRef = sessionStorage.getItem(platformSlots.primary.sessionKey);
   const secondaryRef = sessionStorage.getItem(platformSlots.secondary.sessionKey);
   if (primaryRef) params.set("session_ref", primaryRef);
   if (secondaryRef) params.set("secondary_session_ref", secondaryRef);
   const query = params.toString() ? `?${params.toString()}` : "";
-  platformState = await api(`/api/platform/status${query}`);
+  const next = await api(`/api/platform/status${query}`);
+  if (seq !== platformStatusSeq) return;
+  platformState = next;
+  if ((!next.enabled && currentRunMode === "report") ||
+      (next.enabled && !next.slots?.secondary && currentRunMode === "dual_agent")) {
+    currentRunMode = "sql_benchmark";
+    document.getElementById("scope").value = "sequential10";
+  }
+  if (!next.enabled || !next.slots?.secondary) currentSingleSlot = "primary";
 
   for (const slot of ["primary", "secondary"]) {
     const cfg = platformSlots[slot];
     const ui = slotUi[slot];
     const data = getSlotState(slot, platformState);
     const storedRef = sessionStorage.getItem(cfg.sessionKey);
-    if (storedRef && data?.connected && !data.selected_session) {
+    if (storedRef && !data?.selected_session) {
       sessionStorage.removeItem(cfg.sessionKey);
       ui.creationRequestId = null;
     }
@@ -1224,11 +1245,14 @@ async function refreshPlatformStatus() {
 
   const secondary = getSlotState("secondary", platformState);
   if (secondary?.connected) {
-    if (secondary.saved_account?.selected_template_id && !slotUi.secondary.selectedTemplateId) {
-      slotUi.secondary.selectedTemplateId = secondary.saved_account.selected_template_id;
-      slotUi.secondary.selectedTemplateName = secondary.saved_account.selected_template_name || "";
-    }
+    const ui = slotUi.secondary;
+    ui.selectedTemplateId = secondary.saved_account?.selected_template_id || "";
+    ui.selectedTemplateName = secondary.saved_account?.selected_template_name || "";
+    const select = slotEl("secondary", "templateSelect");
+    if (select) select.value = ui.selectedTemplateId;
   } else {
+    slotUi.secondary.selectedTemplateId = "";
+    slotUi.secondary.selectedTemplateName = "";
     slotUi.secondary.templatesLoadedFor = null;
     slotUi.secondary.templates = [];
     slotUi.secondary.templateChangedAfterSession = false;
@@ -1236,6 +1260,7 @@ async function refreshPlatformStatus() {
 
   paintPlatformStatus();
   syncSingleAgentNameInput();
+  if (!agentBNameDirty) document.getElementById("agent-b-name").value = defaultAgentBName();
 
   if (secondary?.connected && secondary.supports_template_selection !== false) {
     loadSecondaryTemplates(false);
@@ -1245,7 +1270,7 @@ async function refreshPlatformStatus() {
 async function refreshSlotCaptcha(slot) {
   const ui = slotUi[slot];
   const data = getSlotState(slot);
-  if (ui.captchaLoading || !platformState?.password_login_available || !data) return;
+  if (!slotVisible(slot) || ui.captchaLoading || !platformState?.password_login_available || !data) return;
   const image = slotEl(slot, "captcha");
   const code = slotEl(slot, "vcode");
   if (!image || !code) return;
@@ -1423,7 +1448,7 @@ async function createSlotSession(slot) {
   const statusEl = slotEl(slot, "status");
   if (statusEl) statusEl.textContent = "正在准备测试会话";
   const body = backendSupportsSlots() ? {request_id: ui.creationRequestId, slot} : {request_id: ui.creationRequestId};
-  if (slot === "secondary" && slotUi.secondary.selectedTemplateId) {
+  if (slot === "secondary") {
     body.template_id = slotUi.secondary.selectedTemplateId;
   }
   try {
@@ -1569,9 +1594,9 @@ function renderIndex() {
 }
 
 function setRunMode(mode) {
-  if (!["sql_benchmark", "dual_agent", "report"].includes(mode)) return;
+  if (runSubmitting || !["sql_benchmark", "dual_agent", "report"].includes(mode)) return;
   currentRunMode = mode;
-  if (mode === "report") currentSingleSlot = "primary";
+
   persistRunMode(mode);
   const scope = document.getElementById("scope");
   if (scope) {
@@ -1584,6 +1609,7 @@ function setRunMode(mode) {
   updateModeSwitchUi();
   paintPlatformStatus();
   syncSingleAgentNameInput();
+  loadSecondaryTemplates();
   ensureVisibleCaptchas().catch(error => {
     const box = slotEl(activeEvaluationSlot(), "error");
     if (box) box.textContent = error.message;
@@ -1592,12 +1618,13 @@ function setRunMode(mode) {
 }
 
 function setSingleSlot(slot) {
-  if (currentRunMode === "report") return;
+  if (runSubmitting || currentRunMode === "report") return;
   if (!platformState?.enabled || !platformState?.slots?.secondary) return;
   currentSingleSlot = slot === "secondary" ? "secondary" : "primary";
   updateModeSwitchUi();
   paintPlatformStatus();
   syncSingleAgentNameInput();
+  loadSecondaryTemplates();
   ensureVisibleCaptchas().catch(error => {
     const box = slotEl(currentSingleSlot, "error");
     if (box) box.textContent = error.message;
@@ -1665,9 +1692,17 @@ async function resolveScope(scope) {
   if (scope === "custom") {
     const caseIds = document.getElementById("case-ids").value.split(/[,，\s]+/).filter(Boolean);
     if (!caseIds.length) throw new Error("请输入题号");
+    const known = new Set(await questionPool(true));
+    if (new Set(caseIds).size !== caseIds.length || caseIds.some(id => !known.has(id))) {
+      throw new Error("题号必须存在且不能重复");
+    }
     return caseIds;
   }
-  if (scope === "verified") return questionPool(false, item => item.business_verified);
+  if (scope === "verified") {
+    const ids = await questionPool(false, item => item.business_verified);
+    if (!ids.length) throw new Error("当前范围没有可测评题目");
+    return ids;
+  }
   if (scope === "percategory2") {
     const cases = await questionCases(false);
     if (!cases.length) throw new Error("当前范围没有可测评题目");
@@ -1724,11 +1759,11 @@ function paintDualReadiness() {
 function applyCreateRunUi() {
   const scope = document.getElementById("scope");
   const isDual = currentRunMode === "dual_agent";
-  const isReport = currentRunMode === "report" || scope.value === "report";
+  const isReport = currentRunMode === "report";
   const reportOption = scope.querySelector('option[value="report"]');
   if (reportOption) {
     reportOption.hidden = isDual;
-    reportOption.disabled = isDual;
+    reportOption.disabled = isDual || platformState?.enabled === false;
   }
   if (isDual && scope.value === "report") scope.value = "sequential10";
 
@@ -1755,7 +1790,7 @@ function applyCreateRunUi() {
       const slotLabel = getSlotState(slot)?.label || (slot === "secondary" ? "智能体 B" : "智能体 A");
       const activeRef = getSlotState(slot)?.selected_session?.ref;
       sessionContext.textContent = `被测平台：${slotLabel}${activeRef ? ` · 测试会话 ${platformSessionLabel(activeRef)}` : " · 点击开始后自动准备测试会话"}`;
-      sessionContext.hidden = false;
+      sessionContext.hidden = platformState?.enabled === false;
     }
   }
 
@@ -1820,9 +1855,12 @@ const waterLossQuestions = [
 ];
 
 async function startRun() {
-  if (runSubmitting) return;
+  if (runSubmitting || !canSubmitRun()) return;
   const button = document.getElementById("confirm");
   runSubmitting = true;
+  const dialog = document.getElementById("dialog");
+  dialog.inert = true;
+  paintPlatformStatus();
   if (button) {
     button.disabled = true;
     button.textContent = "正在准备…";
@@ -1831,6 +1869,7 @@ async function startRun() {
   // 冻结本次提交的模式、槽位与范围，避免异步准备期间被界面切换影响。
   const mode = currentRunMode;
   const activeSlot = mode === "report" ? "primary" : currentSingleSlot;
+  const templateId = slotUi.secondary.selectedTemplateId;
   const scopeValue = document.getElementById("scope").value;
   const agentNameInput = document.getElementById("agent-name");
   const agentName = agentANameDirty ? (agentNameInput?.value || "").trim() : "";
@@ -1855,7 +1894,7 @@ async function startRun() {
         body.case_ids = await resolveScope(scopeValue);
         body.numeric_only = scopeValue !== "all";
       }
-    } else if (mode === "report" || scopeValue === "report") {
+    } else if (mode === "report") {
       await loadReportOptions();
       const reportCaseIds = [...document.querySelectorAll("#report-case-options input:checked")].map(input => input.value);
       if (!reportCaseIds.length) throw new Error("请至少选择一道报告评测题");
@@ -1874,13 +1913,24 @@ async function startRun() {
       if (agentName) body.agent_name = agentName;
     }
     if (mode !== "dual_agent" && activeSlot === "secondary") {
-      const tmplId = slotUi.secondary.selectedTemplateId || getSlotState("secondary")?.saved_account?.selected_template_id || "";
-      if (tmplId) body.template_id = tmplId;
+      body.template_id = templateId;
     }
 
     // 先校验范围，再按 A→B 串行补缺会话，复查后仅提交一次。
     if (platformState?.enabled) {
       const slots = mode === "dual_agent" ? ["primary", "secondary"] : [activeSlot];
+      const before = slots.map(slot => getSlotState(slot));
+      await refreshPlatformStatus();
+      const checkSlots = () => {
+        if (!canSubmitRun() || slots.some((slot, i) => {
+          const now = getSlotState(slot);
+          const old = before[i];
+          return now?.account_name !== old?.account_name ||
+            (old?.selected_session && now?.selected_session?.ref !== old.selected_session.ref) ||
+            (slot === "secondary" && templateId !== slotUi.secondary.selectedTemplateId);
+        })) throw new Error("账号、模板或会话状态已变化，请核对后重新开始");
+      };
+      checkSlots();
       for (const slot of slots) {
         if (!slotConnected(slot)) {
           throw new Error(slot === "secondary" ? "请先在首页登录平台 B" : "请先在首页登录平台 A");
@@ -1889,6 +1939,7 @@ async function startRun() {
         if (button) button.textContent = "正在准备测试会话…";
         await createSlotSession(slot);
         await refreshPlatformStatus();
+        checkSlots();
         if (!getSlotState(slot)?.selected_session) {
           throw new Error("测试会话未就绪，请稍后重试");
         }
@@ -1903,8 +1954,7 @@ async function startRun() {
       }
       if (primaryRef) body.session_ref = primaryRef;
       if (secondaryRef) body.secondary_session_ref = secondaryRef;
-      const tmplId = slotUi.secondary.selectedTemplateId || getSlotState("secondary")?.saved_account?.selected_template_id || "";
-      if (tmplId) body.secondary_template_id = tmplId;
+      if (platformState?.enabled) body.secondary_template_id = templateId;
     } else {
       const activeRef = getSlotState(activeSlot)?.selected_session?.ref;
       if (platformState?.enabled && !activeRef) {
@@ -1914,18 +1964,20 @@ async function startRun() {
     }
 
     if (button) button.textContent = "正在启动测评…";
-    const created = await api("/api/runs", {method: "POST", body: JSON.stringify(body)});
+    const created = await api("/api/runs", {method: "POST", body: JSON.stringify(body)}).catch(error => {
+      if (!error.code) throw new Error("启动结果未知，请先核对历史批次，避免重复发问");
+      throw error;
+    });
     location.href = "/runs/" + encodeURIComponent(created.run_id);
   } catch (err) {
     document.getElementById("start-error").textContent = err.message;
     if (err.code?.startsWith("platform_auth_")) await refreshPlatformStatus().catch(() => {});
+    await ensureVisibleCaptchas();
   } finally {
     runSubmitting = false;
-    if (button) {
-      button.textContent = "开始";
-      button.disabled = false;
-    }
-    applyCreateRunUi();
+    dialog.inert = false;
+    if (button) button.textContent = "开始";
+    paintPlatformStatus();
   }
 }
 

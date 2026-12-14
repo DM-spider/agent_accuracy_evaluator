@@ -353,3 +353,176 @@ def test_load_persisted_rejects_invalid_remaining(tmp_path, remaining):
 
 def test_auth_ttl_default_stays_eight_hours():
     assert AUTH_TTL == 8 * 3600
+
+
+@pytest.mark.parametrize("saved_at", [None, False, "bad", 0, -1, float("nan"), float("inf"), 10**400])
+def test_corrupt_saved_at_never_falls_back_to_mtime(tmp_path, saved_at):
+    path = tmp_path / "sessions.json"
+    _write_sessions(path, saved_at=saved_at, expires_in=300)
+    assert WorkbenchAuthorization(slot="primary", sessions_path=path).restore() is None
+
+
+def test_status_never_falls_back_to_another_identity(tmp_path, monkeypatch):
+    client, _ = _client(tmp_path, monkeypatch, platform={"persist_login": True})
+    _attach_login("secondary", label="Bob", mobile="13900000002")
+    _login(client, "secondary", account="13900000002")
+    fresh = TestClient(app, base_url="http://127.0.0.1:8765")
+    fresh.cookies.set(SECONDARY_AUTH_COOKIE, "stale")
+    assert not fresh.get("/api/platform/status").json()["slots"]["secondary"]["connected"]
+    fresh.cookies.clear()
+    _attach_login("secondary", label="Alice", mobile="13900000003")
+    _login(fresh, "secondary", account="13900000003")
+    fresh.cookies.clear()
+    response = fresh.get("/api/platform/status")
+    assert not response.json()["slots"]["secondary"]["connected"]
+    assert "set-cookie" not in response.headers
+    assert client.get("/api/platform/status").json()["slots"]["secondary"]["account_name"] == "Bob"
+
+
+@pytest.mark.parametrize("body,code", [
+    ({"case_ids": []}, "invalid_case_ids"),
+    ({"run_mode": "dual_agent", "case_ids": []}, "invalid_case_ids"),
+    ({"case_ids": ["CX04"]}, "invalid_case_ids"),
+    ({"report_case_ids": ["RPT-001"], "platform_slot": "secondary"}, "report_requires_primary"),
+    ({"run_mode": "dual_agent", "template_id": ""}, "dual_slot_conflict"),
+    ({"platform_slot": "bogus"}, "invalid_platform_slot"),
+])
+def test_reject_invalid_selection_before_platform_calls(tmp_path, monkeypatch, body, code):
+    client, _ = _client(tmp_path, monkeypatch)
+    response = client.post("/api/runs", json=body)
+    assert response.status_code == 400
+    assert response.json()["detail"]["code"] == code
+
+
+@pytest.mark.parametrize("scenario", ["changed", "expired", "default", "saved"])
+def test_secondary_standard_case_with_saved_preference(tmp_path, monkeypatch, scenario):
+    client, _ = _client(tmp_path, monkeypatch)
+    _attach_login("primary", label="Alice", mobile="13800000001")
+    _attach_login("secondary", label="Bob", mobile="13900000002")
+    _login(client, "primary", account="13800000001")
+    _login(client, "secondary", account="13900000002")
+    auth = api.state()["workbench_auths"]["secondary"]
+    auth.save_selected_template("saved", "偏好模板")
+    template = None if scenario == "saved" else ""
+    sent = []
+
+    def handle(request):
+        assert request.headers["referer"] == SECONDARY_WORKBENCH_REFERER
+        if request.url.path == TASK_CREATE_PATH:
+            return httpx.Response(200, json={"respCode": "SUCCESS", "data": {"success": True, "taskId": "task-b"}})
+        if request.url.path == LLM_LIST_PATH:
+            if scenario == "expired":
+                return httpx.Response(401)
+            return httpx.Response(200, json={"respCode": "SUCCESS", "data": [{"code": "MODEL"}]})
+        if request.url.path == TEMPLATE_DETAIL_PATH:
+            assert scenario == "saved"
+            return httpx.Response(200, json={"respCode": "SUCCESS", "data": {"modelInfo": {"code": "MODEL"}}})
+        assert request.url.path == STREAM_PATH
+        sent.append(json.loads(request.content))
+        return _sse_ok("session-b", "模拟 B 答案")
+
+    _connect(monkeypatch, handle)
+    ref = _create_session(client, "secondary", template_id=template)
+    if scenario == "changed":
+        acquire = api.SessionGuard.acquire
+
+        def switch_after_lock(lease, run_id):
+            acquire(lease, run_id)
+            auth.discard(client.cookies.get(SECONDARY_AUTH_COOKIE))
+
+        monkeypatch.setattr(api.SessionGuard, "acquire", switch_after_lock)
+    body = {"case_ids": ["CX-001"], "platform_slot": "secondary", "session_ref": ref}
+    if template is not None:
+        body["template_id"] = template
+    response = client.post("/api/runs", json=body)
+    if scenario in ("expired", "changed"):
+        assert response.status_code == 401
+        assert response.json()["detail"]["code"] == ("platform_auth_expired" if scenario == "expired" else "platform_auth_required")
+        assert not sent
+        assert auth.identity(client.cookies.get(SECONDARY_AUTH_COOKIE)) is None
+        assert api.state()["workbench_auth"].identity(client.cookies.get(AUTH_COOKIE))
+        assert not list((tmp_path / "session_guards").glob("*.json"))
+        return
+    assert response.status_code == 200
+    run_id = response.json()["run_id"]
+    _wait(client, run_id)
+    run = client.get(f"/api/runs/{run_id}").json()
+    assert run["status"] == "COMPLETED"
+    assert run["agent_name"] == ("偏好模板" if scenario == "saved" else "通用工作空间（B）")
+    assert len(sent) == 1 and sent[0]["taskId"] == "task-b"
+    assert sent[0].get("templateId", "") == ("saved" if scenario == "saved" else "")
+    assert run["platform_session"]["session_id"] == "session-b"
+    assert client.get("/api/runs").json()["runs"][0]["agent_name"] == run["agent_name"]
+    url = f"/api/runs/{run_id}/cases/CX-001"
+    detail = client.get(url).json()
+    assert detail["agent_answer"]["text"] == "模拟 B 答案"
+    assert not detail.get("agent_b_answer")
+    assert client.post(url + "/sql-recheck", json={}).status_code == 200
+    for fmt in ("json", "xlsx", "html"):
+        export = client.get(f"/api/runs/{run_id}/export", params={"format": fmt})
+        assert export.status_code == 200 and export.content
+        assert b"tok-Bob" not in export.content
+
+
+def test_logout_does_not_restore_other_browser(tmp_path, monkeypatch):
+    first, _ = _client(tmp_path, monkeypatch, platform={"persist_login": True})
+    second = TestClient(app, base_url="http://127.0.0.1:8765")
+    for client, label, account in [(first, "Alice", "13800000001"), (second, "Bob", "13900000002")]:
+        _attach_login("primary", label=label, mobile=account)
+        _login(client, "primary", account=account)
+    assert first.post("/api/platform/auth/logout", json={}).status_code == 200
+    assert not first.get("/api/platform/status").json()["connected"]
+    assert second.get("/api/platform/status").json()["account_name"] == "Bob"
+
+
+def test_dual_rejects_duplicate_task_before_stream(tmp_path, monkeypatch):
+    client, _ = _client(tmp_path, monkeypatch)
+    for slot, label, account in [("primary", "Alice", "13800000001"), ("secondary", "Bob", "13900000002")]:
+        _attach_login(slot, label=label, mobile=account)
+        _login(client, slot, account=account)
+
+    def handle(request):
+        if request.url.path == TASK_CREATE_PATH:
+            return httpx.Response(200, json={"respCode": "SUCCESS", "data": {"success": True, "taskId": "same"}})
+        assert request.url.path == TEMPLATE_DETAIL_PATH
+        return httpx.Response(200, json={"respCode": "SUCCESS", "data": {"modelInfo": {"code": "M"}}})
+
+    _connect(monkeypatch, handle)
+    response = client.post("/api/runs", json={
+        "run_mode": "dual_agent",
+        "session_ref": _create_session(client, "primary"),
+        "secondary_session_ref": _create_session(client, "secondary"),
+    })
+    assert response.status_code == 409
+    assert response.json()["detail"]["code"] == "platform_task_conflict"
+    assert not api._LIVE_LOCK.locked()
+
+
+def test_latest_candidate_skips_locked_retired_and_unfinished_tasks(tmp_path, monkeypatch):
+    client, _ = _client(tmp_path, monkeypatch)
+    _attach_login("secondary", label="Bob", mobile="13900000002")
+    _login(client, "secondary", account="13900000002")
+
+    def handle(request):
+        assert request.url.path == TASK_CREATE_PATH
+        return httpx.Response(200, json={"respCode": "SUCCESS", "data": {"success": True, "taskId": uuid4().hex}})
+
+    _connect(monkeypatch, handle)
+    st = api.state()
+    repo = st["repo"]
+    candidate = _create_session(client, "secondary")
+    locked = _create_session(client, "secondary")
+    session = repo.get_platform_session(locked)
+    api._session_guard(st, session).acquire("blocked-run")
+    repo.retire_platform_session(_create_session(client, "secondary"))
+    for task in (None, ""):
+        ref = uuid4().hex
+        repo.reserve_platform_session(ref, session["profile_id"], session["owner_key"])
+        if task is not None:
+            repo.finish_platform_session(ref, task)
+    status = client.get("/api/platform/status", params={"secondary_session_ref": locked}).json()["slots"]["secondary"]
+    assert status["selected_session"]["ref"] == locked
+    assert status["blocked"] and status["pending_sessions"][0]["run_id"] == "blocked-run"
+    assert status["latest_session"]["ref"] == candidate
+    repo.retire_platform_session(candidate)
+    assert client.get("/api/platform/status").json()["slots"]["secondary"]["latest_session"] is None

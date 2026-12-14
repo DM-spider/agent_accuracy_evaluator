@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import json
+import math
 import sqlite3
 import threading
+from contextlib import ExitStack
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
 from uuid import UUID
@@ -117,9 +119,10 @@ def bootstrap(settings: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     raw_ttl_hours = platform_cfg.get("login_ttl_hours")
     try:
         ttl_hours = float(raw_ttl_hours) if raw_ttl_hours not in (None, "") else AUTH_TTL / 3600
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         ttl_hours = AUTH_TTL / 3600
-    ttl_seconds = int(ttl_hours * 3600) if ttl_hours > 0 else AUTH_TTL
+    duration = ttl_hours * 3600
+    ttl_seconds = int(duration) if math.isfinite(duration) and 1 <= duration <= 2**53 else AUTH_TTL
     credential_store = SavedCredentialStore(
         runtime_dir() / SAVED_CREDENTIALS_FILE if persist_login else None
     )
@@ -317,7 +320,7 @@ async def login_workbench_account(request: Request):
     if previous_key and previous_key != key:
         auth.logout(previous_key)
     response = JSONResponse({"connected": True, "slot": resolved_slot}, headers={"Cache-Control": "no-store"})
-    response.delete_cookie(cfg.cookie_name, path="/api")
+    response.delete_cookie(cfg.cookie_name + "_logged_out", path="/api")
     response.set_cookie(
         cfg.cookie_name,
         key,
@@ -359,6 +362,11 @@ async def logout_workbench_account(request: Request):
         auth.clear_saved_credentials()
     response = JSONResponse({"connected": False, "slot": resolved_slot}, headers={"Cache-Control": "no-store"})
     response.delete_cookie(cfg.cookie_name, path="/api")
+    # 显式退出与丢失 Cookie 不同，不能悄悄切换到另一浏览器的剩余账号。
+    response.set_cookie(
+        cfg.cookie_name + "_logged_out", "1", max_age=auth.ttl_seconds, path="/api",
+        httponly=True, samesite="lax", secure=request.url.scheme == "https",
+    )
     return response
 
 
@@ -533,7 +541,7 @@ def create_run(body: CreateRunBody, request: Request = None) -> Dict[str, Any]:
         _error("invalid_run_mode", f"不支持的评测模式：{body.run_mode}")
     dual_run = raw_mode == "dual_agent"
     single_slot_given = body.platform_slot is not None and str(body.platform_slot).strip() != ""
-    template_given = body.template_id is not None and str(body.template_id).strip() != ""
+    template_given = body.template_id is not None
     active_slot = _resolve_slot(body.platform_slot)
     platform_enabled = bool((settings.get("platform") or {}).get("enabled"))
     if dual_run and (single_slot_given or template_given):
@@ -559,16 +567,27 @@ def create_run(body: CreateRunBody, request: Request = None) -> Dict[str, Any]:
             chosen.add(SOURCE_CASE_ID)
         report_contracts = [contract for contract in catalog if contract.case_id in chosen]
 
+    if not report_run and body.case_ids is not None and body.adhoc_questions is None:
+        ids = body.case_ids
+        if not ids or len(set(ids)) != len(ids) or set(ids) - {c.case_id for c in st["contracts"]}:
+            _error("invalid_case_ids", "题号必须存在且不能重复")
+
+    def secondary_name(template_id):
+        saved = _slot_auth(st, "secondary").saved_account_info()
+        if template_id is not None and template_id.strip() != saved.get("selected_template_id"):
+            return ""
+        return str(saved.get("selected_template_name") or "").strip()
+
     if dual_run:
         agent_name = (body.agent_name or "").strip() or "漏损智能体（A）"
         saved_b_name = ""
         if "workbench_auths" in st and "secondary" in (st.get("workbench_auths") or {}):
-            saved_b_name = str(_slot_auth(st, "secondary").saved_account_info().get("selected_template_name") or "").strip()
+            saved_b_name = secondary_name(body.secondary_template_id)
         secondary_agent_name = (body.secondary_agent_name or "").strip() or saved_b_name or "对比智能体（B）"
         effective_mode = "dual_agent"
     else:
         if active_slot == "secondary":
-            saved_b_name = str(_slot_auth(st, "secondary").saved_account_info().get("selected_template_name") or "").strip()
+            saved_b_name = secondary_name(body.template_id)
             agent_name = (body.agent_name or "").strip() or saved_b_name or "通用工作空间（B）"
         else:
             agent_name = body.agent_name or "water-loss-agent"
@@ -645,6 +664,8 @@ def create_run(body: CreateRunBody, request: Request = None) -> Dict[str, Any]:
             if not body.secondary_session_ref:
                 _error("secondary_platform_session_required", "请先新建智能体 B 测试会话")
             session_b = _test_session(st, connection_b, body.secondary_session_ref)
+            if session_b["task_id"] == session["task_id"]:
+                _error("platform_task_conflict", "双智能体不能使用同一个工作台任务，请核对后新建会话", 409)
             try:
                 model_code_b = connection_b.fetch_model_code()
             except PlatformSessionError as exc:
@@ -732,11 +753,24 @@ def create_run(body: CreateRunBody, request: Request = None) -> Dict[str, Any]:
             max_rows=int((settings.get("database") or {}).get("max_rows") or 5000),
         )
 
-    known_ids = {c.case_id for c in run_contracts}
-    if adhoc is None and case_ids and (len(set(case_ids)) != len(case_ids) or set(case_ids) - known_ids):
-        _error("invalid_case_ids", "题号必须存在且不能重复")
     guard = None
     guard_b = None
+
+    def _cleanup(release_a, release_b, *, discard_expired):
+        # 即使某一侧撤销身份或释放租约失败，另一侧仍须清理。
+        with ExitStack() as stack:
+            stack.callback(_LIVE_LOCK.release)
+            for lease, stream, slot, key, release in (
+                (guard, client, active_slot, browser_key, release_a),
+                (guard_b, client_b, "secondary", browser_key_b, release_b),
+            ):
+                if hasattr(stream, "close"):
+                    stack.callback(stream.close)
+                if lease and release:
+                    stack.callback(lease.release)
+                if lease and discard_expired and getattr(stream, "authorization_expired", False):
+                    stack.callback(_slot_auth(st, slot).discard, key)
+
     if not _LIVE_LOCK.acquire(blocking=False):
         _error("live_run_active", "已有实时测评正在运行", 409)
     try:
@@ -836,23 +870,7 @@ def create_run(body: CreateRunBody, request: Request = None) -> Dict[str, Any]:
             except Exception:
                 pass
             finally:
-                try:
-                    if guard:
-                        if getattr(client, "authorization_expired", False):
-                            _slot_auth(st, active_slot).discard(browser_key)
-                        if completed_a:
-                            guard.release()
-                    if guard_b:
-                        if getattr(client_b, "authorization_expired", False):
-                            _slot_auth(st, "secondary").discard(browser_key_b)
-                        if completed_b:
-                            guard_b.release()
-                finally:
-                    _LIVE_LOCK.release()
-                    if hasattr(client, "close"):
-                        client.close()
-                    if client_b is not None and hasattr(client_b, "close"):
-                        client_b.close()
+                _cleanup(completed_a, completed_b, discard_expired=True)
 
         job = threading.Thread(target=_job, daemon=True)
         with _LOCK:
@@ -860,17 +878,7 @@ def create_run(body: CreateRunBody, request: Request = None) -> Dict[str, Any]:
             st.setdefault("jobs", {})[ctx.run_id] = job
         job.start()
     except Exception:
-        try:
-            if guard:
-                guard.release()
-            if guard_b:
-                guard_b.release()
-        finally:
-            _LIVE_LOCK.release()
-            if hasattr(client, "close"):
-                client.close()
-            if client_b is not None and hasattr(client_b, "close"):
-                client_b.close()
+        _cleanup(True, True, discard_expired=False)
         raise
     return {
         "run_id": ctx.run_id,
@@ -901,7 +909,8 @@ def _slot_status(
     browser_key = _browser_key(request, slot)
     identity = auth.identity(browser_key) if enabled else None
     restored_key = None
-    if identity is None and enabled and request.headers.get("sec-fetch-site") != "cross-site":
+    if (enabled and not browser_key and not request.cookies.get(s_cfg.cookie_name + "_logged_out")
+            and request.headers.get("sec-fetch-site") != "cross-site"):
         restored = auth.restore()
         if restored:
             restored_key, identity = restored
@@ -922,6 +931,8 @@ def _slot_status(
         sessions = st["repo"].list_platform_sessions_for_owner(connection.profile_id, connection.owner_key)
         target = target_ref.hex if target_ref is not None else None
         for session in sessions:
+            if not session.get("task_id"):
+                continue
             guard = _session_guard(st, session)
             blocked = guard.blocked()
             if (

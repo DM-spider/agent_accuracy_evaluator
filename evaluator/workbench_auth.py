@@ -269,7 +269,7 @@ def _credential(value):
 
 def _finite_timestamp(value):
     return (isinstance(value, (int, float)) and not isinstance(value, bool)
-            and math.isfinite(float(value)) and float(value) > 0)
+            and 0 < value <= 2**53)
 
 
 def _organization_id(data):
@@ -440,13 +440,13 @@ class WorkbenchAuthorization:
             return
         now_wall = time.time()
         saved_at = payload.get("saved_at") if isinstance(payload, dict) else None
-        if not _finite_timestamp(saved_at):
+        if "saved_at" not in payload:
             # 兼容没有 saved_at 的旧文件：改用可信文件时间保守折算。
             try:
                 saved_at = self.sessions_path.stat().st_mtime
             except OSError:
                 return
-        if not _finite_timestamp(saved_at) or saved_at > now_wall + 300:
+        if not _finite_timestamp(saved_at) or saved_at > now_wall:
             # 时间戳非法或明显来自未来（时钟回拨）时不恢复，要求重新登录。
             return
         elapsed = max(0.0, now_wall - float(saved_at))
@@ -519,15 +519,15 @@ class WorkbenchAuthorization:
                     pass
 
     def restore(self):
-        """Return the newest still-valid session so a lost browser cookie can resume."""
+        """Only restore an unambiguous session after loss of the browser cookie."""
         if self.sessions_path is None:
             return None
         now = time.monotonic()
         with self._lock:
             self._sessions = {token: entry for token, entry in self._sessions.items() if entry[0] > now}
-            if not self._sessions:
+            if len(self._sessions) != 1:
                 return None
-            key = max(self._sessions, key=lambda token: self._sessions[token][0])
+            key = next(iter(self._sessions))
             return key, self._sessions[key][1]
 
     def remaining_ttl(self, key):
