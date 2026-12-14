@@ -100,3 +100,85 @@ def test_body_can_arrive_after_the_header_timeout():
     finally:
         server.close()
         thread.join(timeout=2)
+
+
+def test_total_timeout_preserves_stream_total_timeout_code():
+    import httpx
+
+    class SlowStream(httpx.SyncByteStream):
+        def __iter__(self):
+            yield b'data: {"type":"heartbeat"}\n\n'
+            time.sleep(0.08)
+            yield b'data: {"type":"heartbeat"}\n\n'
+
+    def handle(request):
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=SlowStream())
+
+    client = StreamAgentClient(
+        session_id="s",
+        task_id="t",
+        template_id="tpl",
+        org_id="o",
+        login_session="secret",
+        total_timeout=0.04,
+        read_timeout=5,
+        headers_timeout=5,
+        transport=httpx.MockTransport(handle),
+    )
+    answer = client.ask(_case(), _context())
+    assert answer.error == "STREAM_ERROR:TimeoutError:STREAM_TOTAL_TIMEOUT"
+    assert answer.completion_status == "unknown"
+
+
+def test_from_options_defaults_match_report_budget_and_incomplete_details():
+    import httpx
+
+    client = StreamAgentClient.from_options(
+        {},
+        session_id="s",
+        task_id="t",
+        template_id="tpl",
+        org_id="o",
+        login_session="secret",
+    )
+    assert client.read_timeout == 1800
+    assert client.total_timeout == 1800
+    assert client.max_stream_bytes == 64_000_000
+
+    payload = (
+        'data: {"type":"response.incomplete","response":{"id":"r1","status":"incomplete",'
+        '"incomplete_details":{"reason":"max_output_tokens"}}}\n\n'
+    )
+    client2 = StreamAgentClient(
+        session_id="s",
+        task_id="t",
+        template_id="tpl",
+        org_id="o",
+        login_session="secret",
+        transport=httpx.MockTransport(
+            lambda request: httpx.Response(200, headers={"content-type": "text/event-stream"}, text=payload)
+        ),
+    )
+    answer = client2.ask(_case(), _context())
+    assert answer.error == "REMOTE_RESPONSE.INCOMPLETE"
+    assert answer.completion_status == "failed"
+    assert answer.response_body["remote_error"]["message"] == "max_output_tokens"
+
+
+def test_flat_remote_error_preserves_public_details_without_credentials():
+    import httpx
+
+    from evaluator.report_evaluation import request_failure_reason
+
+    payload = 'data: {"type":"error","code":"timeout","message":"Bearer secret token=abc","debug":"private"}\n\n'
+    client = StreamAgentClient(
+        session_id="s", task_id="t", template_id="tpl", org_id="o", login_session="secret",
+        transport=httpx.MockTransport(
+            lambda request: httpx.Response(200, headers={"content-type": "text/event-stream"}, text=payload)
+        ),
+    )
+    answer = client.ask(_case(), _context())
+    assert answer.error == "REMOTE_ERROR"
+    assert answer.completion_status == "unknown"
+    assert answer.response_body["remote_error"] == {"code": "timeout", "message": "Bearer [REDACTED] token=[REDACTED]"}
+    assert "平台上游返回 error" in request_failure_reason(answer)

@@ -60,6 +60,12 @@ def output_text(response: dict) -> str:
 
 def public_remote_error(payload: dict, response: dict, credential: str) -> dict:
     raw = payload.get("error") or response.get("error") or {}
+    if not raw and (payload.get("message") or payload.get("code")):
+        raw = {"message": payload.get("message"), "code": payload.get("code")}
+    if not raw:
+        details = payload.get("incomplete_details") or response.get("incomplete_details")
+        if isinstance(details, dict) and details.get("reason"):
+            raw = {"code": "incomplete", "message": details.get("reason")}
     if isinstance(raw, str):
         raw = {"message": raw}
     if not isinstance(raw, dict):
@@ -131,8 +137,8 @@ class StreamAgentClient:
     def from_options(cls, options, **request):
         return cls(
             **request,
-            read_timeout=float(options.get("read_timeout_seconds", 60)),
-            total_timeout=float(options.get("total_timeout_seconds", 300)),
+            read_timeout=float(options.get("read_timeout_seconds", 1800)),
+            total_timeout=float(options.get("total_timeout_seconds", 1800)),
             headers_timeout=float(options.get("headers_timeout_seconds", 60)),
             max_stream_bytes=int(options.get("max_stream_bytes", 64_000_000)),
             retries=int(options.get("retries") or 0),
@@ -144,7 +150,7 @@ class StreamAgentClient:
                  login_session: str, task_name: str = "", url: str = STREAM_URL,
                  origin: str = "", referer: str = "", payload: dict | None = None,
                  model_code: str = "",
-                 read_timeout: float = 60, total_timeout: float = 300, headers_timeout: float = 60,
+                 read_timeout: float = 1800, total_timeout: float = 1800, headers_timeout: float = 60,
                  max_stream_bytes: int = 64_000_000,
                  retries: int = 0,
                  retry_backoff_seconds: float = 5.0, trust_env: bool = False, transport=None,
@@ -384,6 +390,8 @@ class StreamAgentClient:
                     answer.completion_status = "not_sent"
                 if isinstance(exc, ValueError) and str(exc).isupper():
                     answer.error += ":" + str(exc)
+                elif type(exc) is TimeoutError and str(exc) == "STREAM_TOTAL_TIMEOUT":
+                    answer.error += ":STREAM_TOTAL_TIMEOUT"
         finally:
             if not answer.text:
                 answer.text = "\n".join(text_parts[k] for k in sorted(text_parts))

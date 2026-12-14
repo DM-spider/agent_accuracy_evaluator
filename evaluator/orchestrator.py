@@ -734,7 +734,7 @@ class Orchestrator:
                                          "前置专项尚无经核验的正文，本题未发送。")
         answer = self._ask_agent(contract, run_context)
         evaluation, clarification = evaluate_report(self.llm_evaluator, contract, run_context, answer, source)
-        if clarification and evaluation["dimensions"]["body"]["status"] != "MATCH":
+        if clarification and ((evaluation.get("dimensions") or {}).get("body") or {}).get("status") != "MATCH":
             reply = clarification_reply(clarification, spec, run_context, answer.text)
             if reply:
                 first_answer = answer
