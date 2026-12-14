@@ -9,6 +9,16 @@ from decimal import Decimal, ROUND_HALF_UP
 from html import escape
 from pathlib import Path
 
+from evaluator.dual_evaluation import (
+    DUAL_A_WIN,
+    DUAL_B_WIN,
+    DUAL_BOTH_POOR,
+    DUAL_DIMENSIONS,
+    DUAL_TIE_CONSISTENT,
+    DUAL_UNEVALUABLE,
+    DUAL_VERDICT_LABELS,
+    DUAL_VERDICTS,
+)
 from evaluator.evaluation_metrics import run_evaluation_metrics
 from evaluator.models import CaseContract
 from evaluator.normalizer import parse_number
@@ -32,6 +42,51 @@ PROCESS_VERDICTS = {
     "PROCESS_UNKNOWN": ("UNKNOWN", "过程证据不足"),
 }
 RESPONSE_STATUSES = {"completed": "已完成", "failed": "失败", "not_sent": "未发送", "unknown": "未确认"}
+DUAL_CONSISTENCY_LABELS = {
+    "CONSISTENT": "一致",
+    "PARTIALLY_CONSISTENT": "部分一致",
+    "INCONSISTENT": "不一致",
+    "UNKNOWN": "待确认",
+}
+DUAL_DIM_WINNER_LABELS = {
+    "A": "A 占优",
+    "B": "B 占优",
+    "TIE": "平局",
+    "NEITHER": "双差",
+    "UNKNOWN": "待定",
+}
+DUAL_DIFF_TYPE_LABELS = {
+    "VALUE_DIFF": "数值差异",
+    "PERIOD_DIFF": "期间差异",
+    "SCOPE_DIFF": "范围差异",
+    "CALIBER_DIFF": "口径/单位差异",
+    "COMPLETENESS_DIFF": "完整性差异",
+    "INTERPRETATION_DIFF": "解读差异",
+    "OTHER_DIFF": "其他差异",
+}
+DUAL_SEVERITY_LABELS = {"MAJOR": "主要", "MINOR": "次要"}
+DUAL_EXTRA_CSS = """
+.tag.a-win { color: #175cd3; background: #eff8ff; }
+.tag.b-win { color: #6941c6; background: #f4f3ff; }
+.dual-bar { display: flex; height: 10px; border-radius: 999px; overflow: hidden; background: var(--neutral-bg); margin: 10px 0 6px; }
+.dual-bar span { display: block; height: 100%; }
+.dual-bar .seg-a { background: #2e90fa; }
+.dual-bar .seg-b { background: #7f56d9; }
+.dual-bar .seg-tie { background: #12b76a; }
+.dual-bar .seg-poor { background: #f04438; }
+.dual-bar .seg-uneval { background: #98a2b3; }
+.dual-dim-bar { display: flex; height: 6px; border-radius: 999px; overflow: hidden; background: var(--neutral-bg); margin: 8px 0 6px; }
+.dual-dim-bar .seg-a { background: #2e90fa; }
+.dual-dim-bar .seg-b { background: #7f56d9; }
+.dual-dim-bar .seg-match { background: #12b76a; }
+.dual-dim-bar .seg-other { background: #d0d5dd; }
+.dual-legend { display: flex; flex-wrap: wrap; gap: 8px 16px; font-size: 12px; color: var(--muted); margin: 4px 0 10px; }
+.dual-legend i { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 5px; vertical-align: middle; }
+.dual-summaries { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin: 10px 0; }
+.dual-summary-box { background: var(--soft); border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; font-size: 13px; }
+.dual-summary-box strong { display: block; font-size: 12px; color: var(--muted); margin-bottom: 4px; }
+@media (max-width: 900px) { .dual-summaries { grid-template-columns: 1fr; } }
+"""
 
 
 def text(value):
@@ -600,6 +655,431 @@ window.addEventListener('afterprint', () => {
 """
 
 
+def dual_tag(verdict, label=None):
+    css = {
+        DUAL_A_WIN: "a-win",
+        DUAL_B_WIN: "b-win",
+        DUAL_TIE_CONSISTENT: "pass",
+        DUAL_BOTH_POOR: "fail",
+        DUAL_UNEVALUABLE: "review",
+        "A": "a-win",
+        "B": "b-win",
+        "TIE": "pass",
+        "NEITHER": "fail",
+        "CONSISTENT": "pass",
+        "PARTIALLY_CONSISTENT": "partial",
+        "INCONSISTENT": "fail",
+        "MAJOR": "fail",
+        "MINOR": "review",
+    }.get(verdict, "neutral")
+    resolved = (
+        label
+        or DUAL_VERDICT_LABELS.get(verdict)
+        or DUAL_CONSISTENCY_LABELS.get(verdict)
+        or DUAL_DIM_WINNER_LABELS.get(verdict)
+        or STATUSES.get(verdict)
+        or verdict
+    )
+    return f'<span class="tag {css}">{h(resolved)}</span>'
+
+
+def _dual_process_body(process, answer_text, timings, completion_status, events):
+    if not process:
+        if isinstance(events, list) and events:
+            rows = [[timeline_duration(event.get("elapsed_ms")), h(event.get("type") or "")] for event in events[:80]]
+            note = '<p class="note">该侧仅保存了事件类型与时刻。</p>'
+            return note + table(["事件累计", "事件"], rows, numeric_cols=(0,))
+        return '<p class="note">该侧未记录执行过程。</p>'
+    summary = process.get("summary") or {}
+    if "tool_covered_ms" not in process:
+        add_timeline_timing(process)
+    review = review_from_process(process, answer_text or "", timings or {})
+    completion = summary.get("completion_status") or completion_status
+    verdict_status, verdict_label = PROCESS_VERDICTS[review["verdict"]]
+    facts = [
+        ("回答终态", RESPONSE_STATUSES.get(completion, "未记录")),
+        ("首段回答", duration((timings or {}).get("first_answer_ms"))),
+        ("完整响应", duration((timings or {}).get("completed_ms"))),
+        ("传输总耗时", duration((timings or {}).get("transport_total_ms", summary.get("total_ms")))),
+        ("工具调用", f'{review["stats"]["tool_calls"]} 次'),
+        ("过程评测", tag(verdict_status, verdict_label)),
+    ]
+    overview = case_facts(facts)
+    entries = process.get("timeline") or [
+        {"kind": "step", "t_ms": step.get("t_ms"), "step": step} for step in process.get("steps") or []
+    ]
+    warnings = ""
+    step_count = sum(entry.get("kind") == "step" for entry in entries)
+    if process.get("truncated") or "TRACE_TRUNCATED" in (process.get("flags") or []) or review["stats"]["tool_calls"] > step_count:
+        warnings = '<p class="notice">执行过程记录不完整，以下仅展示已保存的条目。</p>'
+    timeline = '<p class="empty">没有记录到工具调用或推理摘要。</p>'
+    if entries:
+        limit = 120
+        timing_note = "累计时间从本次问数发出起算"
+        if process.get("tool_covered_ms") is not None:
+            timing_note += f' · 工具区间累计占用 {timeline_duration(process["tool_covered_ms"])}（重叠按一次计）'
+        timeline = f'<p class="note">{timing_note}</p><ol class="proc-timeline">'
+        timeline += "".join(timeline_entry_html(entry) for entry in entries[:limit]) + "</ol>"
+        if len(entries) > limit:
+            timeline += f'<p class="note">仅显示前 {limit} 条，共 {len(entries)} 条。</p>'
+    findings = []
+    for finding in review["findings"]:
+        calls = [match.group(0) for ref in finding["evidence"] if (match := re.match(r"第 [0-9]+ 次调用", ref))]
+        location = f'（{"、".join(calls)}）' if calls else ""
+        findings.append(f'<li>{h(finding["severity_label"])} · {h(finding["title"])}{location}</li>')
+    findings_html = '<h4>过程异常</h4><ul class="formula">' + "".join(findings) + "</ul>" if findings else ""
+    return overview + warnings + timeline + findings_html + performance_html(process.get("performance"))
+
+
+def _dual_case_html(case, index, contract, agent_a_name, agent_b_name):
+    item, detail, judgment = case
+    result = detail.get("result") or item
+    dual_artifact = detail.get("dual_evaluation") or {}
+    eval_data = dual_artifact.get("evaluation") if isinstance(dual_artifact.get("evaluation"), dict) else (
+        dual_artifact if isinstance(dual_artifact, dict) else {}
+    )
+    review = detail.get("review") or {}
+    final = judgment["final_verdict"]
+    consistency = judgment.get("consistency") or "UNKNOWN"
+    question = result.get("question") or contract.get("question") or item.get("question") or "未记录问题"
+
+    warnings = []
+    if judgment.get("manual_verdict") and judgment["manual_verdict"] != judgment["auto_verdict"]:
+        auto_label = DUAL_VERDICT_LABELS.get(judgment["auto_verdict"], judgment["auto_verdict"])
+        final_label = DUAL_VERDICT_LABELS.get(final, final)
+        warnings.append(
+            f'<div class="notice">人工调整：{h(auto_label)} → {h(final_label)}。'
+            f'以下六维与差异保留自动评估记录。复核备注：{h(review.get("note") or "未记录")}。</div>'
+        )
+    elif review.get("note"):
+        warnings.append(f'<p class="note">复核备注：{h(review["note"])}</p>')
+    if not judgment.get("has_evaluation"):
+        warnings.append('<div class="notice">尚无自动对比评估结果，可在页面人工判定。</div>')
+    if eval_data.get("needs_human_review"):
+        warnings.append('<div class="notice">评估模型提示本题需要人工复核。</div>')
+    if dual_artifact.get("error"):
+        warnings.append(f'<div class="notice">评估异常：{h(dual_artifact["error"])}</div>')
+
+    consistency_label = DUAL_CONSISTENCY_LABELS.get(consistency, consistency)
+    summary_line = (
+        f'<summary><span class="case-id">{h(item["case_id"])}</span>'
+        f'<span class="case-q">{h(question)}</span>'
+        f'{dual_tag(final)}'
+        f'<span class="case-reason">{h(consistency_label)}</span></summary>'
+    )
+
+    status_a = item.get("completion_status") or result.get("completion_status")
+    status_b = item.get("agent_b_completion_status") or result.get("agent_b_completion_status")
+    lat_a = item.get("agent_latency_ms") if item.get("agent_latency_ms") is not None else result.get("agent_latency_ms")
+    lat_b = item.get("agent_b_latency_ms") if item.get("agent_b_latency_ms") is not None else result.get("agent_b_latency_ms")
+    confidence = rate(judgment.get("confidence")) if judgment.get("confidence") is not None else "未记录"
+    facts_html = case_facts([
+        (f"{h(agent_a_name)}（A）状态", f'{h(RESPONSE_STATUSES.get(status_a, status_a or "未记录"))} · {duration(lat_a)}'),
+        (f"{h(agent_b_name)}（B）状态", f'{h(RESPONSE_STATUSES.get(status_b, status_b or "未记录"))} · {duration(lat_b)}'),
+        ("一致性 / 置信度", f'{dual_tag(consistency)} · 置信度 {confidence}'),
+    ])
+
+    summary_text = f'<p class="preserve">{h(judgment.get("summary") or "未记录对比总结")}</p>'
+    side_summaries = ""
+    a_sum = judgment.get("agent_a_summary") or ""
+    b_sum = judgment.get("agent_b_summary") or ""
+    if a_sum or b_sum:
+        side_summaries = (
+            '<div class="dual-summaries">'
+            f'<div class="dual-summary-box"><strong>{h(agent_a_name)}（智能体 A）摘要</strong><p class="preserve">{h(a_sum or "—")}</p></div>'
+            f'<div class="dual-summary-box"><strong>{h(agent_b_name)}（智能体 B）摘要</strong><p class="preserve">{h(b_sum or "—")}</p></div>'
+            '</div>'
+        )
+
+    text_a = (detail.get("agent_answer") or {}).get("text") or ""
+    text_b = (detail.get("agent_b_answer") or {}).get("text") or ""
+    answers_grid = (
+        '<h3>双智能体回答对比</h3>'
+        '<div class="compare-grid">'
+        f'<div class="col"><h4>{h(agent_a_name)}（智能体 A）</h4><div class="pane-body">{answer_html(text_a)}</div></div>'
+        f'<div class="col"><h4>{h(agent_b_name)}（智能体 B）</h4><div class="pane-body">{answer_html(text_b)}</div></div>'
+        '</div>'
+    )
+
+    dims = judgment.get("dimensions") or {}
+    dim_rows = []
+    for dim_key, dim_label in DUAL_DIMENSIONS.items():
+        entry = dims.get(dim_key) or {}
+        d_status = entry.get("status") or "UNKNOWN"
+        d_winner = entry.get("winner") or "UNKNOWN"
+        dim_rows.append([
+            h(dim_label),
+            tag(d_status),
+            dual_tag(d_winner),
+            f'<span class="preserve">{h(entry.get("reason") or "未记录说明")}</span>',
+        ])
+    dims_html = '<h3>六维对比明细</h3>' + table(["维度", "一致状态", "占优方", "说明"], dim_rows)
+
+    diffs = eval_data.get("differences") or []
+    if diffs:
+        diff_rows = []
+        for diff in diffs:
+            dtype = diff.get("type") or "OTHER_DIFF"
+            sev = diff.get("severity") or "MAJOR"
+            diff_rows.append([
+                h(DUAL_DIFF_TYPE_LABELS.get(dtype, dtype)),
+                dual_tag(sev, DUAL_SEVERITY_LABELS.get(sev, sev)),
+                h(diff.get("field") or "—"),
+                h(diff.get("agent_a_value")),
+                h(diff.get("agent_b_value")),
+                f'<span class="preserve">{h(diff.get("explanation") or "—")}</span>',
+            ])
+        diffs_html = f'<h3>差异明细（{len(diffs)} 条）</h3>' + table(
+            ["差异类型", "严重级别", "字段 / 方面", f"{agent_a_name}（A）", f"{agent_b_name}（B）", "说明"],
+            diff_rows,
+            "diff-table",
+        )
+    else:
+        diffs_html = '<h3>差异明细（0 条）</h3><p class="empty">未记录显著差异。</p>'
+
+    raw_a = ((detail.get("agent_answer") or {}).get("raw") or {}).get("response")
+    events_a = raw_a.get("events") if isinstance(raw_a, dict) else None
+    raw_b = ((detail.get("agent_b_answer") or {}).get("raw") or {}).get("response")
+    events_b = raw_b.get("events") if isinstance(raw_b, dict) else None
+
+    proc_a_body = _dual_process_body(
+        detail.get("process") or {},
+        text_a,
+        result.get("agent_timings") or item.get("agent_timings") or {},
+        status_a,
+        events_a,
+    )
+    proc_b_body = _dual_process_body(
+        detail.get("process_b") or {},
+        text_b,
+        result.get("agent_b_timings") or item.get("agent_b_timings") or {},
+        status_b,
+        events_b,
+    )
+    processes_html = (
+        disclosure(f"智能体 A 执行过程（{agent_a_name}）", proc_a_body)
+        + disclosure(f"智能体 B 执行过程（{agent_b_name}）", proc_b_body)
+    )
+
+    body_html = "".join(warnings) + facts_html + summary_text + side_summaries + answers_grid + dims_html + diffs_html + processes_html
+    return (
+        f'<details class="case" id="case-{index}" data-verdict="{h(final)}" data-case-detail>'
+        f'{summary_line}<div class="case-body">{body_html}</div></details>'
+    )
+
+
+def _build_dual_report(repo, run_id, run, metrics, contract_map, cases):
+    dual = metrics.get("dual") or {}
+    agent_a_name = dual.get("agent_a_name") or (run.get("summary") or {}).get("agent_name") or run.get("agent_name") or "智能体 A"
+    agent_b_name = dual.get("agent_b_name") or (run.get("summary") or {}).get("secondary_agent_name") or run.get("secondary_agent_name") or "智能体 B"
+    total = metrics["total_questions"]
+    winner_counts = dual.get("winner_counts") or {}
+    a_win = winner_counts.get(DUAL_A_WIN, 0)
+    b_win = winner_counts.get(DUAL_B_WIN, 0)
+    tie = winner_counts.get(DUAL_TIE_CONSISTENT, 0)
+    both_poor = winner_counts.get(DUAL_BOTH_POOR, 0)
+    uneval = winner_counts.get(DUAL_UNEVALUABLE, 0)
+    c_counts = dual.get("consistency_counts") or {}
+    c_consistent = c_counts.get("CONSISTENT", 0)
+    c_known = c_consistent + c_counts.get("PARTIALLY_CONSISTENT", 0) + c_counts.get("INCONSISTENT", 0)
+    both_completed = dual.get("both_completed", 0)
+    a_completed = dual.get("a_completed", 0)
+    b_completed = dual.get("b_completed", 0)
+    run_status = run.get("status") or (run.get("summary") or {}).get("status") or "UNKNOWN"
+
+    if not cases:
+        title = "本批次尚未记录双智能体对比结果"
+        conclusion = "当前尚无可展示的对比样本。"
+        overview_class = "overview-review"
+    elif both_poor > 0:
+        title = f"{agent_a_name} vs {agent_b_name}：存在双差或明显分歧题目，请重点核对"
+        conclusion = (
+            f"已记录 {len(cases)} 题：A 胜 {a_win} 题、B 胜 {b_win} 题、一致平局 {tie} 题、"
+            f"双差 {both_poor} 题、无法评估 {uneval} 题；一致率 {rate(dual.get('consistency_rate'))}。"
+        )
+        overview_class = ""
+    elif a_win == 0 and b_win == 0 and tie > 0 and uneval == 0:
+        title = f"{agent_a_name} 与 {agent_b_name} 回答高度一致"
+        conclusion = f"本次 {tie} 道可评估题目双方核心结论一致，双边完成率 {rate(dual.get('both_completed_rate'))}。"
+        overview_class = "overview-pass"
+    else:
+        lead = (
+            f"{agent_a_name} 占优（{a_win} : {b_win}）"
+            if a_win > b_win
+            else f"{agent_b_name} 占优（{b_win} : {a_win}）"
+            if b_win > a_win
+            else f"双方胜场持平（{a_win} : {b_win}）"
+        )
+        title = f"双智能体对比完成：{lead}"
+        conclusion = (
+            f"已记录 {len(cases)} 题：A 胜 {a_win} 题、B 胜 {b_win} 题、一致平局 {tie} 题、"
+            f"双差 {both_poor} 题、无法评估 {uneval} 题；一致率 {rate(dual.get('consistency_rate'))}。"
+        )
+        overview_class = "overview-pass" if uneval == 0 else "overview-review"
+
+    warnings = ""
+    if len(cases) < total or run_status != "COMPLETED":
+        warnings += (
+            f'<div class="notice">批次状态：{h(RUN_STATUSES.get(run_status, run_status))}。'
+            f'计划 {total} 题，已记录 {len(cases)} 题，尚未记录 {max(total - len(cases), 0)} 题；当前结果为阶段性结果。</div>'
+        )
+    manual_count = sum(bool(j.get("manual_verdict") and j["manual_verdict"] != j["auto_verdict"]) for _, _, j in cases)
+    if manual_count:
+        warnings += f'<p class="note">{manual_count} 题存在人工改判，汇总按最终结论统计；自动对比维度与差异仍保留。</p>'
+
+    kpi_cards = [
+        (
+            "双边完成率",
+            rate(dual.get("both_completed_rate")),
+            f"双边完成 {both_completed} / 计划 {total} 题（A {a_completed} · B {b_completed}）",
+            "pass" if (dual.get("both_completed_rate") or 0) >= 1 else "",
+        ),
+        (
+            "一致率",
+            rate(dual.get("consistency_rate")),
+            f"完全一致 {c_consistent} / 可判定 {c_known} 题",
+            "pass" if (dual.get("consistency_rate") or 0) >= 0.8 else "",
+        ),
+        (
+            "胜负分布（A : B）",
+            f"{a_win} : {b_win}",
+            f"一致平局 {tie} · 双差 {both_poor} · 无法评估 {uneval}",
+            "partial",
+        ),
+        (
+            "平均耗时（A vs B）",
+            f"{duration(dual.get('avg_latency_a_ms'))} / {duration(dual.get('avg_latency_b_ms'))}",
+            f"{h(agent_a_name)} vs {h(agent_b_name)}",
+            "",
+        ),
+    ]
+    kpis_html = "".join(
+        f'<div class="card{" " + tone if tone else ""}"><div class="num">{display}</div>'
+        f'<div class="label">{label}</div><div class="hint">{sub}</div></div>'
+        for label, display, sub, tone in kpi_cards
+    )
+
+    recorded = len(cases)
+    bar_html = ""
+    if recorded:
+        segs = [
+            ("seg-a", a_win, f"{agent_a_name}胜 {a_win}"),
+            ("seg-tie", tie, f"一致平局 {tie}"),
+            ("seg-b", b_win, f"{agent_b_name}胜 {b_win}"),
+            ("seg-poor", both_poor, f"双差 {both_poor}"),
+            ("seg-uneval", uneval, f"无法评估 {uneval}"),
+        ]
+        bar_spans = "".join(
+            f'<span class="{css_cls}" style="width:{cnt * 100 / recorded:.2f}%" title="{h(lbl)}"></span>'
+            for css_cls, cnt, lbl in segs if cnt > 0
+        )
+        bar_html = (
+            f'<div class="dual-bar" role="img" aria-label="胜负分布条">{bar_spans}</div>'
+            '<div class="dual-legend">'
+            f'<span><i style="background:#2e90fa"></i>A 胜 {a_win} 题</span>'
+            f'<span><i style="background:#12b76a"></i>一致平局 {tie} 题</span>'
+            f'<span><i style="background:#7f56d9"></i>B 胜 {b_win} 题</span>'
+            f'<span><i style="background:#f04438"></i>双差 {both_poor} 题</span>'
+            f'<span><i style="background:#98a2b3"></i>无法评估 {uneval} 题</span>'
+            '</div>'
+        )
+
+    dim_cards = []
+    for key, label in DUAL_DIMENSIONS.items():
+        dim = (metrics.get("dimension_metrics") or {}).get(key) or {}
+        matched = dim.get("matched", 0)
+        partial_cnt = dim.get("partial", 0)
+        mismatched = dim.get("mismatched", 0)
+        evaluable_dim = dim.get("evaluable", 0)
+        dim_a = dim.get("a_win", 0)
+        dim_b = dim.get("b_win", 0)
+        win_total = dim_a + dim_b
+        dim_bar = ""
+        if evaluable_dim:
+            a_pct = dim_a * 100 / max(evaluable_dim, win_total, 1)
+            b_pct = dim_b * 100 / max(evaluable_dim, win_total, 1)
+            match_pct = max(0.0, 100.0 - a_pct - b_pct)
+            dim_bar = (
+                '<div class="dual-dim-bar">'
+                + (f'<span class="seg-a" style="width:{a_pct:.1f}%"></span>' if dim_a else "")
+                + (f'<span class="seg-match" style="width:{match_pct:.1f}%"></span>' if match_pct > 0 else "")
+                + (f'<span class="seg-b" style="width:{b_pct:.1f}%"></span>' if dim_b else "")
+                + '</div>'
+            )
+        dim_cards.append(
+            f'<div class="dim {"failed" if mismatched else ""}">'
+            f'<div class="heading">{h(label)}</div>'
+            f'<h3>{rate(dim.get("rate"))}</h3>'
+            f'<p>一致 {matched} · 部分 {partial_cnt} · 不一致 {mismatched}</p>'
+            f'<p>占优：A 胜 {dim_a} · B 胜 {dim_b}</p>'
+            f'{dim_bar}'
+            f'<p class="mini-count">可核验 {evaluable_dim} / 已记录 {len(cases)} 题</p>'
+            '</div>'
+        )
+    dimension_content = (
+        '<div class="dimensions">' + "".join(dim_cards) + '</div>'
+        '<p class="note">各维度一致率 = 一致题数 / 可核验题数；占优统计基于各维度自动对比的 A/B 胜出计数。</p>'
+    )
+
+    sections = [
+        _dual_case_html(case, index, contract_map.get(case[0]["case_id"], {}), agent_a_name, agent_b_name)
+        for index, case in enumerate(cases)
+    ]
+    cases_html = "".join(sections) if sections else '<p class="empty">本批次尚无题目结果。</p>'
+    options = "".join(
+        f'<option value="{key}">{h(DUAL_VERDICT_LABELS[key])}</option>'
+        for key in DUAL_VERDICTS
+    )
+    timestamps = [
+        str((detail.get("dual_evaluation") or {}).get("created_at"))
+        for _, detail, _ in cases
+        if (detail.get("dual_evaluation") or {}).get("created_at")
+    ]
+    timestamp = max(timestamps, default=run.get("finished_at") or run.get("started_at") or "")
+    css = (Path(__file__).parent / "static" / "report.css").read_text(encoding="utf-8") + DUAL_EXTRA_CSS
+    method = (
+        '<ul class="formula">'
+        '<li>双边完成率：智能体 A 与智能体 B 均成功返回有效文本的题数 / 计划题数。</li>'
+        '<li>一致率：双方核心数据、口径与结论完全一致（CONSISTENT）的题数 / 可判定一致性题数。</li>'
+        '<li>最终结论分为五类：智能体 A 胜（A_WIN）、智能体 B 胜（B_WIN）、一致平局（TIE_CONSISTENT）、双差（BOTH_POOR）与无法评估（UNEVALUABLE）。</li>'
+        '<li>支持人工改判最终结论；概览胜负分布与一致率随人工改判实时更新，六维明细与差异明细保留自动对比证据。</li>'
+        '<li>双智能体模式不连接业务数据库，也不执行 SQL 基准核验；如需数值真值校验请使用基准核验模式。</li>'
+        '</ul>'
+    )
+    return (
+        f'<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">'
+        f'<meta name="viewport" content="width=device-width, initial-scale=1">'
+        f'<title>双智能体对比评测报告 · {h(run_id)}</title><style>{css}</style></head><body>'
+        '<div class="toolbar"><span>双智能体对比评测报告 · 可离线阅读</span>'
+        '<button type="button" id="expand">展开全部证据</button>'
+        '<button type="button" id="collapse">收起证据</button>'
+        '<button type="button" id="print">打印 / 另存 PDF</button></div><main class="report">'
+        '<header class="cover"><div class="eyebrow">双智能体对比评测 · 离线报告</div>'
+        f'<h1>{h(title)}</h1>'
+        f'<div class="sub"><span>智能体 A：{h(agent_a_name)}</span><span>智能体 B：{h(agent_b_name)}</span>'
+        f'<span>批次：{h(run_id)}</span><span>状态：{h(RUN_STATUSES.get(run_status, run_status))}</span>'
+        f'<span>最近评估：{h(local_time(timestamp))}（北京时间）</span></div>'
+        '<nav aria-label="报告目录"><a href="#overview">结果概览</a><a href="#dimensions">六维对比统计</a>'
+        '<a href="#cases">逐题双栏对比</a><a href="#method">指标口径</a></nav></header>'
+        f'<section class="section {overview_class}" id="overview"><div class="section-title"><span class="index">01</span><h2>本次对比概览</h2></div>'
+        f'<div class="conclusion"><h3>{h(title)}</h3><p>{h(conclusion)}</p></div>{warnings}'
+        f'<div class="kpis">{kpis_html}</div>{bar_html}</section>'
+        f'<section class="section" id="dimensions"><div class="section-title"><span class="index">02</span><h2>六维对比统计</h2></div>{dimension_content}</section>'
+        '<section class="section" id="cases"><div class="section-title"><span class="index">03</span><h2>逐题双栏对比</h2></div>'
+        f'<div class="report-filters"><label for="search">查找题目</label><input id="search" type="search" placeholder="题号、问题或关键词">'
+        f'<label for="status">最终结论</label><select id="status"><option value="">全部结论</option>{options}</select>'
+        f'<button id="reset" type="button">重置</button><span id="visible-count" class="note" aria-live="polite">显示 {len(cases)} / {len(cases)} 题</span></div>'
+        '<p class="note">题目按评测顺序排列；筛选仅影响下方题目详情，概览统计保持整批范围。</p>'
+        '<p id="filter-empty" class="empty" hidden>没有符合筛选条件的题目。</p>'
+        f'{cases_html}</section>'
+        f'<section class="section" id="method"><div class="section-title"><span class="index">04</span><h2>如何理解对比指标</h2></div>{method}</section>'
+        f'<footer class="footer">批次 {h(run_id)} · 所有数据来自双智能体对比评测存档与人工复核记录。<br>'
+        '本文件可离线转发；正文不包含原始请求 JSON 或会话凭据。'
+        '<p class="print-hint">打印时会展开全部证据，打印结束后恢复阅读状态。</p></footer>'
+        f'</main><script>{REPORT_SCRIPT}</script></body></html>'
+    )
+
+
 def build_report(repo, run_id, contracts):
     run = repo.get_run(run_id) or {}
     metrics = run_evaluation_metrics(repo, run_id, contracts)
@@ -617,6 +1097,8 @@ def build_report(repo, run_id, contracts):
         return turn if turn is not None else float("inf")
 
     cases.sort(key=_case_order)
+    if metrics.get("run_mode") == "dual_agent" or "dual" in metrics:
+        return _build_dual_report(repo, run_id, run, metrics, contract_map, cases)
     total = metrics["total_questions"]
     generated = metrics["final"]["generated_questions"]
     report_run = "report" in metrics
