@@ -66,13 +66,19 @@ const dualDimensionLabels = {
 };
 const consistencyLabels = {
   CONSISTENT: "一致",
+  PARTIALLY_CONSISTENT: "部分一致",
   PARTIAL: "部分一致",
+  INCONSISTENT: "不一致",
   DIVERGENT: "分歧",
+  UNKNOWN: "待确认",
   UNEVALUABLE: "无法评估"
 };
 const dualIssueTypeLabels = {
+  PERIOD_DIFF: "期间差异",
   PERIOD_MISMATCH: "期间差异",
+  SCOPE_DIFF: "范围差异",
   SCOPE_MISMATCH: "范围差异",
+  CALIBER_DIFF: "口径与单位差异",
   CALIBER_MISMATCH: "口径差异",
   UNIT_MISMATCH: "单位差异",
   NUMERIC_MISMATCH: "数值差异",
@@ -80,9 +86,11 @@ const dualIssueTypeLabels = {
   VALUE_DIFF: "数值差异",
   COMPLETENESS_DIFF: "完整性差异",
   MISSING_INFO: "信息缺失",
+  INTERPRETATION_DIFF: "解读与结论差异",
   CLARITY_DIFF: "表达清晰度差异",
   CONCLUSION_DIFF: "结论分歧",
   METHOD_DIFF: "分析方法差异",
+  OTHER_DIFF: "其他差异",
   OTHER: "其他差异"
 };
 const dimensionStatusLabels = {MATCH: "一致", PARTIAL: "部分", MISMATCH: "不一致", UNKNOWN: "未知", NA: "不适用"};
@@ -402,6 +410,7 @@ function dualDimAdvantage(dim) {
   if (raw === "A" || raw === "A_WIN" || raw === "AGENT_A") return {code: "A", text: "A 占优"};
   if (raw === "B" || raw === "B_WIN" || raw === "AGENT_B") return {code: "B", text: "B 占优"};
   if (raw === "TIE" || raw === "EQUAL" || raw === "BOTH" || raw === "NONE" || raw === "DRAW") return {code: "TIE", text: "持平"};
+  if (raw === "NEITHER" || raw === "BOTH_POOR") return {code: "NEITHER", text: "均欠佳"};
   return {code: "", text: ""};
 }
 
@@ -409,8 +418,11 @@ function dualDifferenceDimension(item) {
   if (item?.dimension && dualDimensionLabels[item.dimension]) return item.dimension;
   const type = String(item?.type || item?.category || "").toUpperCase();
   return {
+    PERIOD_DIFF: "period",
     PERIOD_MISMATCH: "period",
+    SCOPE_DIFF: "scope",
     SCOPE_MISMATCH: "scope",
+    CALIBER_DIFF: "caliber_unit",
     CALIBER_MISMATCH: "caliber_unit",
     UNIT_MISMATCH: "caliber_unit",
     NUMERIC_MISMATCH: "numeric_consistency",
@@ -421,16 +433,27 @@ function dualDifferenceDimension(item) {
     MISSING_INFO: "completeness",
     MISSING_FIELD: "completeness",
     MISSING_ROW: "completeness",
+    INTERPRETATION_DIFF: "clarity_actionability",
     CLARITY_DIFF: "clarity_actionability",
   }[type] || "other";
 }
 
 function dualSeverityInfo(severity) {
   const raw = String(severity || "").toUpperCase();
+  if (raw === "MAJOR") return {cls: "error", label: "重大"};
+  if (raw === "MINOR") return {cls: "warning", label: "轻微"};
   if (raw === "HIGH" || raw === "ERROR" || raw === "CRITICAL") return {cls: "error", label: "高"};
   if (raw === "MEDIUM" || raw === "WARNING" || raw === "WARN") return {cls: "warning", label: "中"};
   if (raw === "LOW" || raw === "INFO") return {cls: "info", label: "低"};
   return {cls: "warning", label: raw || "—"};
+}
+
+function dualSideLabel(name, side, verbose = true) {
+  const clean = String(name || "").trim();
+  const s = side === "B" ? "B" : "A";
+  if (!clean) return `智能体 ${s}`;
+  if (new RegExp(`[（(](?:智能体\\s*)?${s}[）)]$`, "i").test(clean)) return clean;
+  return verbose ? `${clean}（智能体 ${s}）` : `${clean}（${s}）`;
 }
 
 function renderDualDiff(dualEvaluation, judgment, agentAName, agentBName) {
@@ -442,7 +465,7 @@ function renderDualDiff(dualEvaluation, judgment, agentAName, agentBName) {
     return `<div class="llm-empty"><strong>尚无双智能体对比结果</strong>${note}</div>`;
   }
   const verdict = judge.final_verdict || data.winner || "UNEVALUABLE";
-  const consistency = judge.consistency || data.consistency || "UNEVALUABLE";
+  const consistency = judge.consistency || data.consistency || "UNKNOWN";
   const overridden = Boolean(judge.manual_verdict) && judge.manual_verdict !== judge.auto_verdict;
   const confidence = data.confidence;
   const dimensions = data.dimensions || judge.dimensions || {};
@@ -520,8 +543,8 @@ function renderDualDiff(dualEvaluation, judgment, agentAName, agentBName) {
       <p class="llm-summary">${escapeHtml(data.summary || judge.summary || "无总评说明")}</p>
       ${overridden ? `<p class="llm-meta">已人工改判结论；以下维度和差异保留自动对比记录。</p>` : ""}
       ${(summaryA || summaryB) ? `<div class="dual-agent-summaries">
-        <div class="dual-summary-card"><strong>${escapeHtml(agentAName)}（智能体 A）摘要</strong><p>${escapeHtml(summaryA || "无")}</p></div>
-        <div class="dual-summary-card is-b"><strong>${escapeHtml(agentBName)}（智能体 B）摘要</strong><p>${escapeHtml(summaryB || "无")}</p></div>
+        <div class="dual-summary-card"><strong>${escapeHtml(dualSideLabel(agentAName, "A"))}摘要</strong><p>${escapeHtml(summaryA || "无")}</p></div>
+        <div class="dual-summary-card is-b"><strong>${escapeHtml(dualSideLabel(agentBName, "B"))}摘要</strong><p>${escapeHtml(summaryB || "无")}</p></div>
       </div>` : ""}
     </section>
     <h3 class="llm-section-title">六维对比</h3>
@@ -533,7 +556,7 @@ function renderDualDiff(dualEvaluation, judgment, agentAName, agentBName) {
         <button type="button" class="btn ghost" data-dual-diff-reset>查看全部</button>
       </div>
       ${diffRows
-        ? `<div class="llm-table-scroll" tabindex="0" role="region" aria-label="双智能体差异明细，可横向滚动"><table class="llm-differences dual-differences"><thead><tr><th>差异类型</th><th>严重度</th><th>指标 / 方面</th><th>${escapeHtml(agentAName)}（A）</th><th>${escapeHtml(agentBName)}（B）</th><th>说明</th></tr></thead><tbody>${diffRows}</tbody></table></div>`
+        ? `<div class="llm-table-scroll" tabindex="0" role="region" aria-label="双智能体差异明细，可横向滚动"><table class="llm-differences dual-differences"><thead><tr><th>差异类型</th><th>严重度</th><th>指标 / 方面</th><th>${escapeHtml(dualSideLabel(agentAName, "A", false))}</th><th>${escapeHtml(dualSideLabel(agentBName, "B", false))}</th><th>说明</th></tr></thead><tbody>${diffRows}</tbody></table></div>`
         : ""}
       <p class="llm-empty" data-dual-diff-empty ${items.length ? "hidden" : ""}>${consistency === "CONSISTENT" ? "双边回答高度一致，未发现明显差异。" : "未记录逐项差异明细，请结合总评与六维说明判断。"}</p>
     </section>
@@ -1322,6 +1345,13 @@ function dualRunWinnerBrief(h, s) {
     const poor = wc.BOTH_POOR ?? 0;
     return `A ${a} · B ${b} · 平 ${tie}${poor ? ` · 双差 ${poor}` : ""}`;
   }
+  if (h.a_win !== undefined || h.b_win !== undefined || h.tie_consistent !== undefined || h.both_poor !== undefined) {
+    const a = h.a_win ?? 0;
+    const b = h.b_win ?? 0;
+    const tie = h.tie_consistent ?? 0;
+    const poor = h.both_poor ?? 0;
+    return `A ${a} · B ${b} · 平 ${tie}${poor ? ` · 双差 ${poor}` : ""}`;
+  }
   if (h.a_win_rate !== undefined || h.b_win_rate !== undefined) {
     return `A ${pct(h.a_win_rate)} · B ${pct(h.b_win_rate)}`;
   }
@@ -1788,7 +1818,8 @@ async function renderRun() {
     const progress = (run.status === "RUNNING" || run.status === "PENDING") ? await api(`/api/runs/${encodeURIComponent(runId)}/progress`) : {};
     const runStatus = {RUNNING: "运行中", PENDING: "等待中", COMPLETED: "已完成", FAILED: "运行失败", INTERRUPTED: "已中断"}[run.status] || run.status;
     const sessionName = run.platform_session?.name;
-    const secondarySessionName = run.secondary_platform_session?.name;
+    const secondarySessionName = run.secondary_platform_session?.name
+      || (run.platform_session?.secondary_ref ? platformSessionLabel(run.platform_session.secondary_ref) : "");
     const sessionMeta = [sessionName, secondarySessionName].filter(Boolean).join(" / ");
     document.getElementById("run-title").textContent = isDual
       ? "双智能体对比评测"
@@ -1827,7 +1858,7 @@ async function renderRun() {
         [
           "回答一致率",
           metricValue(dual.consistency_rate),
-          `一致 ${cc.CONSISTENT ?? 0} · 部分一致 ${cc.PARTIAL ?? 0} · 分歧 ${cc.DIVERGENT ?? 0}（可评估 ${evalQ} 题）`,
+          `一致 ${cc.CONSISTENT ?? 0} · 部分一致 ${cc.PARTIALLY_CONSISTENT ?? cc.PARTIAL ?? 0} · 不一致 ${cc.INCONSISTENT ?? cc.DIVERGENT ?? 0}（可评估 ${evalQ} 题）`,
         ],
         [
           "胜负分布",
@@ -2060,7 +2091,7 @@ async function renderCaseTable(runId, isDual = false) {
       ranked.map(c => {
         const note = dualVerdictNote(c);
         const question = c.question || "";
-        const consistency = c.consistency || "UNEVALUABLE";
+        const consistency = c.consistency || "UNKNOWN";
         const aMs = (c.agent_timings || {}).completed_ms ?? (c.agent_timings || {}).transport_total_ms ?? c.agent_latency_ms ?? c.latency_a_ms;
         const bMs = (c.agent_b_timings || {}).completed_ms ?? (c.agent_b_timings || {}).transport_total_ms ?? c.agent_b_latency_ms ?? c.latency_b_ms;
         const timing = `A ${compactDuration(aMs)} · B ${compactDuration(bMs)}`;
@@ -2326,8 +2357,8 @@ async function renderCase() {
     evidence.dataset.evaluation = "dual";
     agentPaneEl.classList.add("pane-a");
     evidencePaneEl.classList.add("pane-b");
-    agentPaneEl.querySelector("header").innerHTML = dualPaneHeaderHtml(`${agentAName}（智能体 A）`, judgment.agent_a_completed, statusA, latencyA);
-    evidencePaneEl.querySelector("header").innerHTML = dualPaneHeaderHtml(`${agentBName}（智能体 B）`, judgment.agent_b_completed, statusB, latencyB);
+    agentPaneEl.querySelector("header").innerHTML = dualPaneHeaderHtml(dualSideLabel(agentAName, "A"), judgment.agent_a_completed, statusA, latencyA);
+    evidencePaneEl.querySelector("header").innerHTML = dualPaneHeaderHtml(dualSideLabel(agentBName, "B"), judgment.agent_b_completed, statusB, latencyB);
     document.getElementById("agent-result").innerHTML = agent ? mdTables(agent) : "<em>无回答</em>";
     evidencePane.innerHTML = agentB ? mdTables(agentB) : "<em>无回答</em>";
 
@@ -2336,8 +2367,8 @@ async function renderCase() {
     bindDualDiff(diffPane);
 
     document.getElementById("tab-agent").innerHTML = `
-      <section class="dual-agent-block">${renderAgentRequestResponseBlock(`一、${agentAName}（智能体 A）请求与返回`, rawA, statusA)}</section>
-      <section class="dual-agent-block">${renderAgentRequestResponseBlock(`二、${agentBName}（智能体 B）请求与返回`, rawB, statusB)}</section>`;
+      <section class="dual-agent-block">${renderAgentRequestResponseBlock(`一、${dualSideLabel(agentAName, "A")}请求与返回`, rawA, statusA)}</section>
+      <section class="dual-agent-block">${renderAgentRequestResponseBlock(`二、${dualSideLabel(agentBName, "B")}请求与返回`, rawB, statusB)}</section>`;
 
     const processA = detail.process || null;
     const processB = detail.process_b || null;
@@ -2350,20 +2381,23 @@ async function renderCase() {
       primary_failure: result.agent_b_primary_failure,
       error_types: result.agent_b_error_types || [],
     };
+    const logsA = Object.assign({}, logs, {
+      agent_error: logs.agent_a_error || logs.agent_error,
+    });
     const logsB = detail.logs_b || {
       agent_error: logs.agent_b_error || respB.error,
       exceptions: logs.agent_b_exceptions || [],
     };
     document.getElementById("tab-logs").innerHTML = `
       <section class="proc-part">
-        <h3 class="proc-part-title">一、${escapeHtml(agentAName)}（智能体 A）执行记录</h3>
+        <h3 class="proc-part-title">一、${escapeHtml(dualSideLabel(agentAName, "A"))}执行记录</h3>
         <div class="proc-block"><h4>1. 运行概览</h4>${agentOverview(result, timing, processA)}</div>
         <div class="proc-block"><h4>2. 执行时间轴</h4>${processA ? processTimeline(processA) : legacyEvents(respA)}${performanceTrace(processA?.performance)}</div>
-        <div class="proc-block"><h4>3. 执行结果</h4>${executionResult(result, respA, logs)}</div>
+        <div class="proc-block"><h4>3. 执行结果</h4>${executionResult(result, respA, logsA)}</div>
         <div class="proc-block"><h4>4. 过程评测</h4>${processReviewPanel(processA?.review, Boolean(processA), processA?.narrative)}</div>
       </section>
       <section class="proc-part">
-        <h3 class="proc-part-title">二、${escapeHtml(agentBName)}（智能体 B）执行记录</h3>
+        <h3 class="proc-part-title">二、${escapeHtml(dualSideLabel(agentBName, "B"))}执行记录</h3>
         <div class="proc-block"><h4>1. 运行概览</h4>${agentOverview(resultB, timingB, processB)}</div>
         <div class="proc-block"><h4>2. 执行时间轴</h4>${processB ? processTimeline(processB) : legacyEvents(respB)}${performanceTrace(processB?.performance)}</div>
         <div class="proc-block"><h4>3. 执行结果</h4>${executionResult(resultB, respB, logsB)}</div>

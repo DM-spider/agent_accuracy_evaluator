@@ -165,6 +165,7 @@ table { width: 100%; border-collapse: collapse; background: #fffdf8; }
 th, td { border-bottom: 1px solid var(--line); padding: 8px 10px; text-align: center; font-size: 13px; vertical-align: middle; }
 th { font-size: 14px; font-weight: 650; letter-spacing: 0.08em; text-transform: uppercase; color: var(--muted); background: #f3ead6; }
 td.num, th.num { text-align: center; font-family: var(--font); }
+#case-table { overflow-x: auto; }
 #case-table table { table-layout: fixed; width: 100%; }
 #case-table th, #case-table td {
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis; vertical-align: middle;
@@ -916,8 +917,11 @@ pre { white-space: pre-wrap; overflow-wrap: anywhere; }
   white-space: nowrap;
 }
 .consistency-tag.CONSISTENT { color: var(--moss); border-color: var(--moss); background: #f2f8f3; }
+.consistency-tag.PARTIALLY_CONSISTENT,
 .consistency-tag.PARTIAL { color: var(--stamp-partial); border-color: var(--stamp-partial); background: #fdf8ec; }
+.consistency-tag.INCONSISTENT,
 .consistency-tag.DIVERGENT { color: var(--stamp-fail); border-color: var(--stamp-fail); background: #fdf2f2; }
+.consistency-tag.UNKNOWN,
 .consistency-tag.UNEVALUABLE { color: var(--muted); border-color: var(--line); background: var(--paper); }
 
 /* ===== 概览页 · 双智能体样式 ===== */
@@ -942,6 +946,9 @@ pre { white-space: pre-wrap; overflow-wrap: anywhere; }
 }
 .agent-pill-a { color: var(--teal-ink); background: #eaf5f3; border-color: #b7dcd6; }
 .agent-pill-b { color: var(--blue); background: var(--blue-soft); border-color: #bfd4ea; }
+.dimension-strip:has(.dual-dim-metric) {
+  grid-template-columns: repeat(auto-fit, minmax(156px, 1fr));
+}
 .dual-dim-metric {
   flex-direction: column;
   align-items: stretch;
@@ -953,14 +960,18 @@ pre { white-space: pre-wrap; overflow-wrap: anywhere; }
   align-items: baseline;
   gap: 6px;
 }
+.dual-dim-top strong { white-space: nowrap; }
 .dual-dim-sub {
   font-size: 11px;
   color: var(--muted);
   font-variant-numeric: tabular-nums;
 }
-.dual-case-table th:nth-child(2), .dual-case-table td:nth-child(2) { width: 118px; overflow: visible; }
-.dual-case-table th:nth-child(3), .dual-case-table td:nth-child(3) { width: 98px; }
-.dual-case-table th:nth-child(5), .dual-case-table td:nth-child(5) { width: 170px; }
+#case-table .dual-case-table { min-width: 820px; }
+#case-table .dual-case-table th:nth-child(1), #case-table .dual-case-table td:nth-child(1) { width: 82px; }
+#case-table .dual-case-table th:nth-child(2), #case-table .dual-case-table td:nth-child(2) { width: 106px; overflow: visible; }
+#case-table .dual-case-table th:nth-child(3), #case-table .dual-case-table td:nth-child(3) { width: 96px; overflow: visible; }
+#case-table .dual-case-table th:nth-child(4), #case-table .dual-case-table td:nth-child(4) { width: 28%; }
+#case-table .dual-case-table th:nth-child(5), #case-table .dual-case-table td:nth-child(5) { width: 146px; }
 
 /* ===== 详情页 · 双智能体对照与结果对比 ===== */
 .pane-badges {
@@ -1034,6 +1045,7 @@ pre { white-space: pre-wrap; overflow-wrap: anywhere; }
 .dual-dim-adv.adv-A { color: var(--teal); }
 .dual-dim-adv.adv-B { color: var(--blue); }
 .dual-dim-adv.adv-TIE { color: var(--moss); }
+.dual-dim-adv.adv-NEITHER { color: var(--stamp-fail); }
 
 .dual-differences { min-width: 920px; }
 .dual-differences th:nth-child(1) { width: 12%; }
