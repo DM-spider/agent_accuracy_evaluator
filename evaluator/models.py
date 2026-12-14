@@ -8,6 +8,8 @@ from typing import Any, Dict, List, Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from evaluator.reference_models import ReferenceSpec
+
 
 class CaseStatus(str, Enum):
     PASS = "PASS"
@@ -191,12 +193,17 @@ class CaseContract(BaseModel):
     review_required: List[str] = Field(default_factory=list)
     not_scored_reason: Optional[str] = None
     report_spec: Optional[ReportSpec] = None
+    # 新基准来源（snapshot / cli）；旧 SQL 契约保持缺省，不改变任何行为。
+    reference_spec: Optional[ReferenceSpec] = None
+    consistency_group: str = ""
+    followup_turns: List[str] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def _numeric_contract(self) -> "CaseContract":
         if not self.numeric_evaluable:
             return self
-        if not self.sql_template and not self.sql_source:
+        new_source = bool(self.reference_spec and self.reference_spec.provider in {"snapshot", "cli"})
+        if not new_source and not self.sql_template and not self.sql_source:
             self.review_required = list(dict.fromkeys(self.review_required + ["sql"]))
         if not self.measures:
             self.review_required = list(dict.fromkeys(self.review_required + ["measures"]))
@@ -230,6 +237,12 @@ class RunContext(BaseModel):
     latest_periods: Dict[str, int] = Field(default_factory=dict)
     run_mode: str = "sql_benchmark"
     secondary_agent_name: str = ""
+    # 基准来源与冻结身份；旧 SQL 批次保持 sql / 空值。
+    reference_source: str = "sql"
+    reference_set_id: str = ""
+    reference_set_digest: str = ""
+    reference_set_name: str = ""
+    judge_mode: str = "v1"
 
 
 class CaseMetrics(BaseModel):
@@ -415,6 +428,13 @@ class CaseResult(BaseModel):
     agent_b_retries: int = 0
     agent_b_completion_status: str = ""
     agent_b_timings: Dict[str, Any] = Field(default_factory=dict)
+    # v2 新基准批次的最终投影；旧路径不写这些字段。
+    reference_source: str = "sql"
+    reference_status: str = ""
+    caliber_state: str = ""
+    display_grade: str = ""
+    plain_explanation: str = ""
+    reference_item_count: int = 0
 
 
 class SceneStats(BaseModel):
@@ -460,3 +480,13 @@ class RunSummary(BaseModel):
     timing_summary: Dict[str, Any] = Field(default_factory=dict)
     run_mode: str = "sql_benchmark"
     secondary_agent_name: str = ""
+    # 基准来源、参考集版本摘要与评判策略（不新增数据库列，只进 summary_json）。
+    reference_source: str = "sql"
+    reference_set_id: str = ""
+    reference_set_digest: str = ""
+    reference_set_name: str = ""
+    judge_mode: str = "v1"
+    reference_status_counts: Dict[str, int] = Field(default_factory=dict)
+    display_grade_distribution: Dict[str, int] = Field(default_factory=dict)
+    anti_fabrication: Dict[str, Any] = Field(default_factory=dict)
+    consistency_groups: List[Dict[str, Any]] = Field(default_factory=list)

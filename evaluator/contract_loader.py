@@ -36,8 +36,17 @@ def validate_contracts(contracts: List[CaseContract], expected_count: Optional[i
     for contract in contracts:
         if not contract.numeric_evaluable:
             continue
-        if not contract.sql_template and not contract.sql_source:
+        new_source = bool(contract.reference_spec and contract.reference_spec.provider in {"snapshot", "cli"})
+        if not new_source and not contract.sql_template and not contract.sql_source:
             errors.append(f"{contract.case_id}: 数值题缺少 SQL")
+        if new_source:
+            # 新来源单独校验：禁止与 SQL 来源混用，且必须声明题号与审核状态。
+            if contract.sql_template or contract.sql_source:
+                errors.append(f"{contract.case_id}: 新基准来源不得混入 SQL 模板")
+            if contract.reference_spec.provider == "cli" and not contract.reference_spec.cli_plan:
+                errors.append(f"{contract.case_id}: CLI 基准缺少只读取数计划")
+            if contract.reference_spec.provider == "snapshot" and not contract.reference_spec.snapshot_case_id:
+                errors.append(f"{contract.case_id}: 快照基准缺少参考题号")
         if not contract.measures and "measures" not in contract.review_required:
             errors.append(f"{contract.case_id}: 数值题缺少指标")
         if contract.result_type == "detail" and not contract.row_key:

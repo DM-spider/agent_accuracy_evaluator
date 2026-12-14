@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 from collections import Counter
 from pathlib import Path
+from evaluator.repository import load_reference_evidence
 from evaluator.dual_evaluation import (
     DUAL_A_WIN,
     DUAL_B_WIN,
@@ -54,11 +55,18 @@ def _contracts_for_run(repo, run_id, contracts):
 def _case_detail(repo, run_id, case):
     detail = dict(case)
     case_dir = Path(repo.runs_dir) / run_id / "cases" / case["case_id"]
+    if case.get("reference_source") in {"snapshot", "cli"}:
+        detail["result"] = json.loads((case_dir / "result.json").read_text(encoding="utf-8"))
+        load_reference_evidence(case_dir, detail)
+        return detail
     for name in ("agent_answer.json", "agent_b_answer.json", "llm_evaluation.json",
-                 "report_evaluation.json", "dual_evaluation.json", "result.json"):
+                 "hybrid_evaluation.json", "report_evaluation.json", "dual_evaluation.json",
+                 "reference_bundle.json", "alignment_summary.json", "result.json"):
         path = case_dir / name
         if path.exists():
             detail[name.removesuffix(".json")] = json.loads(path.read_text(encoding="utf-8"))
+    if detail.get("llm_evaluation") is None and detail.get("hybrid_evaluation") is not None:
+        detail["llm_evaluation"] = detail["hybrid_evaluation"]
     return detail
 
 
@@ -257,7 +265,17 @@ def run_evaluation_metrics(repo, run_id, contracts):
         produced = case.get("completion_status") == "completed" if report_run else agent_produced_result(case, detail)
         generated += int(produced)
         manual = case.get("manual_verdict") or (detail.get("review") or {}).get("verdict")
-        judgment = case_judgment(detail.get("report_evaluation") or detail.get("llm_evaluation"), manual_verdict=manual)
+        result_payload = detail.get("result") or {}
+        not_scored_reason = (
+            result_payload.get("not_scored_reason")
+            if result_payload.get("reference_source") in {"snapshot", "cli"}
+            else None
+        )
+        judgment = case_judgment(
+            detail.get("report_evaluation") or detail.get("llm_evaluation"),
+            manual_verdict=manual,
+            not_scored_reason=not_scored_reason,
+        )
         judgment["generated"] = produced
         judgment["scene_big"] = (contract_map.get(case["case_id"]).scene_big if contract_map.get(case["case_id"]) else "") or case.get("scene_big") or ""
         case_judgments[case["case_id"]] = judgment
@@ -325,7 +343,31 @@ def run_evaluation_metrics(repo, run_id, contracts):
              "failed": counts["MISMATCH"], "unknown": counts["UNKNOWN"]}
             for key, counts in checks.items() if counts
         ]
+    summary = (run_info or {}).get("summary") or {}
+    reference_source = str(summary.get("reference_source") or "sql")
+    if reference_source != "sql":
+        grade_dist = Counter(
+            judgment.get("display_grade") for judgment in case_judgments.values()
+            if judgment.get("display_grade")
+        )
+        metrics["reference"] = {
+            "source": reference_source,
+            "set_id": summary.get("reference_set_id") or "",
+            "set_name": summary.get("reference_set_name") or "",
+            "set_digest": summary.get("reference_set_digest") or "",
+            "judge_mode": summary.get("judge_mode") or "v2",
+            "status_counts": dict(summary.get("reference_status_counts") or {}),
+            "display_grade_distribution": dict(grade_dist),
+            "anti_fabrication": dict(summary.get("anti_fabrication") or {}),
+            "consistency_groups": list(summary.get("consistency_groups") or []),
+        }
     metrics["headline"] = headline_from_metrics(metrics)
+    if reference_source != "sql":
+        metrics["headline"]["reference_source"] = reference_source
+        metrics["headline"]["reference_set_id"] = metrics["reference"]["set_id"]
+        metrics["headline"]["judge_mode"] = metrics["reference"]["judge_mode"]
+        metrics["headline"]["display_grade_distribution"] = metrics["reference"]["display_grade_distribution"]
+        metrics["headline"]["anti_fabrication_score"] = metrics["reference"]["anti_fabrication"].get("score")
     return metrics
 
 

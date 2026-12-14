@@ -11,6 +11,7 @@ from __future__ import annotations
 from collections import defaultdict
 from typing import Dict, List, Optional, Sequence
 
+from evaluator.reference_models import HybridEvaluationArtifact, ReferenceBundle
 from evaluator.models import (
     CaseContract,
     CaseMetrics,
@@ -100,6 +101,51 @@ def result_from_llm_evaluation(contract: CaseContract, artifact: LlmEvaluationAr
             accuracy=accuracy,
             auto_resolved=status is not CaseStatus.REVIEW,
         ),
+    )
+
+
+def reference_item_count(bundle: ReferenceBundle) -> int:
+    total = 0
+    for table in bundle.tables:
+        keys = set(table.row_key)
+        for row in table.rows:
+            for column in table.columns:
+                if column in keys:
+                    continue
+                value = row.get(column)
+                if value not in (None, ""):
+                    total += 1
+    return total
+
+
+def result_from_hybrid_evaluation(
+    contract: CaseContract,
+    artifact: HybridEvaluationArtifact,
+    bundle: ReferenceBundle,
+) -> CaseResult:
+    """v2 唯一结论映射；不改动 v1 result_from_llm_evaluation。"""
+    evaluation = artifact.evaluation
+    verdict = EvaluationVerdict(evaluation.overall_verdict)
+    status = VERDICT_TO_STATUS[verdict]
+    accuracy = 1.0 if verdict is EvaluationVerdict.QUALIFIED else (
+        0.0 if verdict in {EvaluationVerdict.PARTIAL, EvaluationVerdict.UNQUALIFIED} else None
+    )
+    return CaseResult(
+        case_id=contract.case_id,
+        question=contract.question,
+        scene_big=contract.scene_big,
+        result_type=contract.result_type,
+        numeric_evaluable=contract.numeric_evaluable,
+        status=status,
+        primary_failure=evaluation.primary_issue_code,
+        error_types=list(dict.fromkeys(evaluation.issue_codes)),
+        metrics=CaseMetrics(accuracy=accuracy, auto_resolved=status is not CaseStatus.REVIEW),
+        reference_source=bundle.source_type.value,
+        reference_status=bundle.status.value,
+        caliber_state=bundle.caliber_state.value,
+        display_grade=evaluation.display_grade.value,
+        plain_explanation=evaluation.plain_explanation,
+        reference_item_count=reference_item_count(bundle),
     )
 
 

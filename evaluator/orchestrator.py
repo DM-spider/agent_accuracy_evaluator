@@ -10,6 +10,14 @@ from typing import Any, Dict, List, Optional, Sequence
 
 from evaluator.answer_context import align_answer, params_for_period
 from evaluator.adhoc import is_adhoc_case
+from evaluator.hybrid_evaluation import HybridJudge, HYBRID_PROMPT_VERSION, DEFAULT_MIN_CONFIDENCE
+from evaluator.table_alignment import build_alignment_summary
+from evaluator.reference_models import (
+    HybridEvaluationArtifact,
+    ReferenceBundle,
+    ReferenceSourceType,
+    ReferenceStatus,
+)
 from evaluator.dual_evaluation import (
     DUAL_A_WIN,
     DUAL_B_WIN,
@@ -39,7 +47,13 @@ from evaluator.models import (
 from evaluator.repository import Repository
 from evaluator.report_evaluation import check, clarification_reply, evaluate_report, report_dates
 from evaluator.run_context import params_for_resolver, template_params, ym_shift
-from evaluator.scorer import VERDICT_TO_STATUS, result_from_llm_evaluation, score_case, score_run
+from evaluator.scorer import (
+    VERDICT_TO_STATUS,
+    result_from_hybrid_evaluation,
+    result_from_llm_evaluation,
+    score_case,
+    score_run,
+)
 from evaluator.sql_executor import SqlExecutor
 from evaluator.stream_client import StreamAgentClient
 from evaluator.watermark import capture_watermark, tables_in_sql, watermark_changed
@@ -132,6 +146,7 @@ class Orchestrator:
         concurrency: int = 3,
         enable_watermark: bool = True,
         timestamp_columns: Optional[List[str]] = None,
+        reference_provider: Any = None,
     ):
         self.repo = repo
         self.contracts = list(contracts)
@@ -144,6 +159,7 @@ class Orchestrator:
         self.concurrency = max(1, concurrency)
         self.enable_watermark = enable_watermark
         self.timestamp_columns = timestamp_columns
+        self.reference_provider = reference_provider
         self._lock = threading.Lock()
         self.progress: Dict[str, Dict[str, Any]] = {}
         self.session_blocked = False
@@ -159,6 +175,9 @@ class Orchestrator:
     ) -> RunSummary:
         is_dual = self.run_mode == "dual_agent" or run_context.run_mode == "dual_agent"
         effective_mode = "dual_agent" if is_dual else (run_context.run_mode or self.run_mode)
+        reference_source = run_context.reference_source or "sql"
+        if is_dual and reference_source != "sql":
+            raise ValueError("dual_agent 不支持混合数据基准来源")
         self.session_blocked = False
         self.session_blocked_a = False
         self.session_blocked_b = False
@@ -176,15 +195,29 @@ class Orchestrator:
             progress_done=0,
             progress_total=len(selected),
             consistency_threshold=run_context.consistency_threshold,
+            reference_source=reference_source,
+            reference_set_id=run_context.reference_set_id,
+            reference_set_digest=run_context.reference_set_digest,
+            reference_set_name=run_context.reference_set_name,
+            judge_mode=run_context.judge_mode or ("v2" if reference_source != "sql" else "v1"),
         )
         self.repo.create_run(summary)
-        self.repo.write_json(run_context.run_id, "run_context.json", run_context.model_dump(mode="json"))
+        legacy = reference_source == "sql"
+        ctx_keys = {"reference_source", "reference_set_id", "reference_set_digest", "reference_set_name", "judge_mode"}
+        contract_keys = {"reference_spec", "consistency_group", "followup_turns"}
+        self.repo.write_json(run_context.run_id, "run_context.json", run_context.model_dump(
+            mode="json", exclude=ctx_keys if legacy else None,
+        ))
         self.repo.write_json(
             run_context.run_id,
             "contracts_snapshot.json",
-            [c.model_dump(mode="json") for c in selected],
+            [c.model_dump(mode="json", exclude=contract_keys if legacy else None) for c in selected],
         )
-        sequential_mode = is_dual or bool(getattr(self.agent_client, "sequential", False))
+        sequential_mode = (
+            is_dual
+            or reference_source != "sql"
+            or bool(getattr(self.agent_client, "sequential", False))
+        )
         with self._lock:
             self.progress[run_context.run_id] = {
                 "done": 0,
@@ -216,7 +249,7 @@ class Orchestrator:
                         prog = self.progress[run_context.run_id]
                         prog["done"] = len(results)
                         prog["finished"] = [item.case_id for item in results]
-            elif getattr(self.agent_client, "sequential", False):
+            elif sequential_mode:
                 for turn, contract in enumerate(selected, 1):
                     with self._lock:
                         prog = self.progress[run_context.run_id]
@@ -230,6 +263,12 @@ class Orchestrator:
                         else:
                             result = score_case(contract, not_scored_reason="NOT_SENT_SESSION_BLOCKED")
                             result.turn_index = turn
+                            if reference_source != "sql":
+                                result.reference_source = reference_source
+                                result.completion_status = "not_sent"
+                                result.primary_failure = result.not_scored_reason
+                                result.error_types = [result.not_scored_reason]
+                                result.plain_explanation = "会话状态待确认，本题未发送。"
                             self.repo.save_case(run_context.run_id, result)
                     else:
                         result = self._run_one(run_context, contract, turn)
@@ -279,6 +318,7 @@ class Orchestrator:
             status=final_status,
             consistency_threshold=run_context.consistency_threshold,
         )
+        self._attach_reference_summary(summary, run_context, selected, results)
         summary.run_mode = effective_mode
         summary.secondary_agent_name = run_context.secondary_agent_name
         if is_dual:
@@ -334,6 +374,64 @@ class Orchestrator:
             contract = self.contracts_by_id.get(current)
             payload["current_question"] = contract.question if contract else None
         return payload
+
+    def _attach_reference_summary(
+        self,
+        summary: RunSummary,
+        run_context: RunContext,
+        selected: Sequence[CaseContract],
+        results: Sequence[CaseResult],
+    ) -> None:
+        source = run_context.reference_source or "sql"
+        summary.reference_source = source
+        summary.reference_set_id = run_context.reference_set_id
+        summary.reference_set_digest = run_context.reference_set_digest
+        summary.reference_set_name = run_context.reference_set_name
+        summary.judge_mode = run_context.judge_mode or ("v2" if source != "sql" else "v1")
+        if source == "sql":
+            return
+        status_counts: Dict[str, int] = {}
+        grade_dist: Dict[str, int] = {}
+        for result in results:
+            if result.reference_status:
+                status_counts[result.reference_status] = status_counts.get(result.reference_status, 0) + 1
+            if result.display_grade:
+                grade_dist[result.display_grade] = grade_dist.get(result.display_grade, 0) + 1
+        summary.reference_status_counts = status_counts
+        summary.display_grade_distribution = grade_dist
+        checked = [r for r in results if r.reference_status == ReferenceStatus.SOURCE_UNAVAILABLE.value]
+        failed = [r for r in checked if r.status == CaseStatus.FAIL]
+        review = [r for r in checked if r.status not in {CaseStatus.FAIL, CaseStatus.PASS}]
+        passed = [r for r in checked if r.status == CaseStatus.PASS]
+        summary.anti_fabrication = {
+            "checked": len(checked),
+            "passed": len(passed),
+            "failed": len(failed),
+            "review": len(review),
+            "score": round(len(passed) / (len(passed) + len(failed)), 4) if (passed or failed) else None,
+        }
+        groups: Dict[str, List[CaseResult]] = {}
+        by_id = {c.case_id: c for c in selected}
+        for result in results:
+            contract = by_id.get(result.case_id)
+            group = (getattr(contract, "consistency_group", "") or "") if contract else ""
+            if not group and contract and contract.reference_spec:
+                group = contract.reference_spec.consistency_group
+            if group:
+                groups.setdefault(group, []).append(result)
+        summary.consistency_groups = [
+            {
+                "group": group,
+                "case_ids": [r.case_id for r in members],
+                "display_grades": [r.display_grade for r in members],
+                "statuses": [r.status.value for r in members],
+                "consistent": (
+                    (len(members) == 3 if group == "QS-07" else len(members) >= 2)
+                    and all(r.display_grade in {"PASS_EXACT", "PASS_WITH_SUPPLEMENT"} for r in members)
+                ),
+            }
+            for group, members in groups.items()
+        ]
 
     def _select_cases(self, case_ids: Optional[Sequence[str]], include_non_numeric: bool) -> List[CaseContract]:
         if case_ids:
@@ -581,6 +679,211 @@ class Orchestrator:
         )
         return result
 
+    def _stamp_reference_result(
+        self, result: CaseResult, bundle: ReferenceBundle, source: str
+    ) -> CaseResult:
+        result.reference_source = source
+        result.reference_status = bundle.status.value
+        result.caliber_state = bundle.caliber_state.value
+        result.reference_item_count = sum(
+            1 for table in bundle.tables for row in table.rows
+            for field in table.columns if field not in table.row_key and row.get(field) not in (None, "")
+        )
+        return result
+
+    def _fetch_error_bundle(self, contract: CaseContract, source: str, error: str) -> ReferenceBundle:
+        try:
+            source_type = ReferenceSourceType(source)
+        except ValueError:
+            source_type = ReferenceSourceType.SNAPSHOT
+        return ReferenceBundle(
+            source_type=source_type,
+            status=ReferenceStatus.FETCH_ERROR,
+            case_id=contract.case_id,
+            error=error[:500],
+            captured_at=_now(),
+            review_required=["REFERENCE_FETCH_FAILED"],
+        )
+
+    def _ask_reference_agent(self, contract: CaseContract, run_context: RunContext) -> tuple:
+        followups = list(contract.followup_turns or [])
+        if not followups and contract.reference_spec:
+            followups = list(contract.reference_spec.followup_turns or [])
+        questions = [contract.question, *followups]
+        answers: List[AgentAnswer] = []
+        for index, question in enumerate(questions):
+            ask_contract = contract if index == 0 else contract.model_copy(update={"question": question})
+            try:
+                answer = self._ask_agent(ask_contract, run_context)
+            except Exception as exc:
+                answer = AgentAnswer(case_id=contract.case_id, question=question,
+                                     error=type(exc).__name__, completion_status="failed")
+            if answer.completion_status == "completed" and (answer.error or not (answer.text or "").strip()):
+                answer.completion_status = "failed"
+            answers.append(answer)
+            if answer.error or answer.completion_status != "completed" or not (answer.text or "").strip():
+                return answer, answers
+        first = answers[0]
+        if len(answers) == 1:
+            return first, answers
+        combined = "\n\n".join(
+            f"[第{index + 1}轮] {(answer.text or '').strip()}" for index, answer in enumerate(answers)
+        )
+        return AgentAnswer(
+            case_id=contract.case_id,
+            question=contract.question,
+            text=combined,
+            latency_ms=sum(item.latency_ms for item in answers),
+            retries=sum(item.retries for item in answers),
+            model=first.model,
+            http_url=first.http_url,
+            http_status=answers[-1].http_status,
+            request_body=first.request_body,
+            response_body=first.response_body,
+            completion_status="completed",
+            timings=first.timings,
+        ), answers
+
+    def _evaluate_reference_case(
+        self, run_context: RunContext, contract: CaseContract, turn: int, source: str
+    ) -> CaseResult:
+        logs: Dict[str, Any] = {
+            "judge_mode": "v2", "reference_source": source, "turns": [], "exceptions": [],
+        }
+        bundle: Optional[ReferenceBundle] = None
+        if self.reference_provider is None:
+            bundle = self._fetch_error_bundle(contract, source, "参考基准 provider 未配置")
+        else:
+            try:
+                bundle = self.reference_provider.resolve(contract, run_context)
+            except Exception as exc:
+                logs["exceptions"].append(type(exc).__name__)
+                bundle = self._fetch_error_bundle(contract, source, type(exc).__name__)
+        if bundle.case_id != contract.case_id or bundle.source_type.value != source:
+            bundle = self._fetch_error_bundle(contract, source, "基准身份与题目不一致")
+        if source == "snapshot" and bundle.mapping_version.startswith("csv_2026_12_"):
+            if run_context.anchor_time.strftime("%Y-%m") != "2026-12":
+                bundle.review_required.append("超出快照取证月份，需核对相对期间")
+            if bundle.source_case_no == "QS-07" and getattr(self.agent_client, "sequential", False):
+                bundle.review_required.append("共享会话无法验证三问上下文隔离")
+        has_followups = contract.followup_turns or (contract.reference_spec and contract.reference_spec.followup_turns)
+        unsupported = has_followups and not getattr(self.agent_client, "supports_followups", False)
+        if bundle.status == ReferenceStatus.FETCH_ERROR or unsupported:
+            fetch_failed = bundle.status == ReferenceStatus.FETCH_ERROR
+            reason = "REFERENCE_FETCH_FAILED" if fetch_failed else "FOLLOWUP_UNSUPPORTED"
+            result = CaseResult(
+                case_id=contract.case_id,
+                question=contract.question,
+                scene_big=contract.scene_big,
+                result_type=contract.result_type,
+                numeric_evaluable=contract.numeric_evaluable,
+                status=CaseStatus.NOT_SCORED,
+                not_scored_reason=reason,
+                primary_failure=reason,
+                error_types=[reason],
+                completion_status="not_sent",
+                plain_explanation=("参考基准取数失败，本题自动不可评，不归咎智能体答错。" if fetch_failed
+                                   else "当前智能体不支持同一会话连续追问，本题未发送。"),
+            )
+            result.turn_index = turn
+            self._stamp_reference_result(result, bundle, source)
+            result.alignment = {
+                "judge_mode": "v2", "reference_source": source,
+                "reference_status": bundle.status.value,
+                "reference_error": bundle.error,
+            }
+            self.repo.save_case(
+                run_context.run_id, result,
+                logs=logs, reference_bundle=bundle,
+            )
+            return result
+
+        agent_answer, turn_answers = self._ask_reference_agent(contract, run_context)
+        logs["turns"] = [
+            {
+                "question": answer.question,
+                "text": answer.text,
+                "status": answer.completion_status,
+                "latency_ms": answer.latency_ms,
+                "error": answer.error,
+            }
+            for answer in turn_answers
+        ]
+        if agent_answer.error or agent_answer.completion_status != "completed" or not (agent_answer.text or "").strip():
+            logs["agent_error"] = agent_answer.error
+            result = CaseResult(
+                case_id=contract.case_id,
+                question=contract.question,
+                scene_big=contract.scene_big,
+                result_type=contract.result_type,
+                numeric_evaluable=contract.numeric_evaluable,
+                status=CaseStatus.NOT_SCORED,
+                not_scored_reason="AGENT_FAIL",
+                primary_failure="AGENT_FAIL",
+                error_types=["AGENT_FAIL"],
+                plain_explanation="智能体回答未完成，本题自动不可评，不归咎错答。",
+            )
+            result.turn_index = turn
+            self._stamp_reference_result(result, bundle, source)
+            result.alignment = {
+                "judge_mode": "v2", "reference_source": source,
+                "reference_status": bundle.status.value,
+            }
+            return self._save_result(
+                run_context, result, agent_answer, None, logs, result.alignment, turn,
+                reference_bundle=bundle,
+            )
+
+        text = agent_answer.text or ""
+        alignment_summary = build_alignment_summary(bundle, contract, text)
+        min_confidence = float(getattr(self.llm_evaluator, "min_confidence", DEFAULT_MIN_CONFIDENCE) or DEFAULT_MIN_CONFIDENCE)
+        judge = HybridJudge(self.llm_evaluator, min_confidence=max(0.0, min_confidence))
+        input_hash = judge.input_hash(bundle, contract, alignment_summary, text)
+        model = str(getattr(self.llm_evaluator, "model", "") or "")
+        reusable = self.repo.find_reusable_llm_evaluation(
+            run_context.run_id,
+            contract.case_id,
+            input_hash=input_hash,
+            model=model,
+            prompt_version=HYBRID_PROMPT_VERSION,
+        )
+        if reusable:
+            artifact = HybridEvaluationArtifact.model_validate(reusable)
+        else:
+            artifact = judge.evaluate(bundle, contract, alignment_summary, text)
+        result = result_from_hybrid_evaluation(contract, artifact, bundle)
+        result.turn_index = turn
+        result.alignment = {
+            "judge_mode": "v2",
+            "reference_source": source,
+            "reference_status": bundle.status.value,
+            "caliber_state": bundle.caliber_state.value,
+            "alignment_counts": {
+                "matched": alignment_summary.matched_count,
+                "deviated": alignment_summary.deviated_count,
+                "missing": alignment_summary.missing_count,
+                "extra_rows": alignment_summary.extra_row_count,
+                "extra_columns": alignment_summary.extra_column_count,
+                "ambiguous": alignment_summary.ambiguous_count,
+                "coverage_rate": alignment_summary.coverage_rate,
+                "value_accuracy_rate": alignment_summary.value_accuracy_rate,
+            },
+            "signals": alignment_summary.signals.model_dump(mode="json"),
+        }
+        logs["llm"] = {
+            "reused": bool(reusable),
+            "input_hash": input_hash,
+            "prompt_version": HYBRID_PROMPT_VERSION,
+            "error": artifact.error,
+            "validation_notes": artifact.validation_notes[:10],
+        }
+        return self._save_result(
+            run_context, result, agent_answer, None, logs, result.alignment, turn,
+            reference_bundle=bundle,
+            alignment_summary=alignment_summary,
+            hybrid_evaluation=artifact,
+        )
+
     def _run_one(self, run_context: RunContext, contract: CaseContract, turn: int = 0) -> CaseResult:
         self._set_case_phase(run_context, contract, "preparing")
         try:
@@ -594,6 +897,13 @@ class Orchestrator:
     def _evaluate_case(self, run_context: RunContext, contract: CaseContract, turn: int) -> CaseResult:
         if contract.report_spec:
             return self._run_report(run_context, contract, turn)
+        provider_name = ""
+        if run_context.reference_source in {"snapshot", "cli"}:
+            provider_name = run_context.reference_source
+        elif contract.reference_spec and contract.reference_spec.provider in {"snapshot", "cli"}:
+            raise ValueError("禁止在 SQL 批次中使用数据接口题目")
+        if provider_name:
+            return self._evaluate_reference_case(run_context, contract, turn, provider_name)
         logs: Dict[str, Any] = {"retries": 0, "exceptions": []}
         if not contract.numeric_evaluable:
             result = score_case(contract, not_scored_reason="NON_NUMERIC")
@@ -756,7 +1066,11 @@ class Orchestrator:
         logs = {"agent_error": answer.error} if answer and answer.error else {}
         return self._save_result(run_context, result, answer, None, logs, {}, turn, report_evaluation=evaluation)
 
-    def _save_result(self, run_context, result, agent_answer, sql_snapshot, logs, alignment, turn, report_evaluation=None):
+    def _save_result(
+        self, run_context, result, agent_answer, sql_snapshot, logs, alignment, turn,
+        report_evaluation=None, reference_bundle=None, alignment_summary=None,
+        hybrid_evaluation=None,
+    ):
         result.agent_latency_ms = agent_answer.latency_ms if agent_answer else 0
         result.sql_latency_ms = sql_snapshot.latency_ms if sql_snapshot else 0
         result.retries = agent_answer.retries if agent_answer else 0
@@ -765,7 +1079,7 @@ class Orchestrator:
         result.agent_timings = agent_answer.timings if agent_answer else {}
         result.alignment = alignment
         process_payload = build_process(agent_answer) if agent_answer else None
-        if process_payload:
+        if process_payload and (run_context.reference_source or "sql") == "sql":
             from evaluator.process_narrative import narrate, needs_narrative
             if needs_narrative(process_payload):
                 narrative = narrate(self.llm_evaluator, process_payload, result.question)
@@ -780,5 +1094,8 @@ class Orchestrator:
             logs=logs,
             process_payload=process_payload,
             report_evaluation=report_evaluation,
+            reference_bundle=reference_bundle,
+            alignment_summary=alignment_summary,
+            hybrid_evaluation=hybrid_evaluation,
         )
         return result

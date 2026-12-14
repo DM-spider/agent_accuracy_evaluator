@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+from evaluator.reference_models import display_reference_value
 import math
 import re
 from datetime import datetime, timedelta, timezone
@@ -33,6 +34,15 @@ DIMENSIONS = {
     "row_coverage": "行覆盖", "numeric_accuracy": "数值", "unit_caliber": "单位口径",
 }
 VERDICTS = {"QUALIFIED": "合格", "PARTIAL": "部分作答", "UNQUALIFIED": "不合格", "UNEVALUABLE": "无法评估"}
+DISPLAY_GRADE_LABELS = {
+    "PASS_EXACT": "精确通过",
+    "PASS_WITH_SUPPLEMENT": "补充通过",
+    "PARTIAL_ACCEPTABLE": "可接受的部分作答",
+    "FAIL_VALUE_OR_CALIBER": "数值/口径失败",
+    "FAIL_CONFLICT_OR_MISSING": "冲突或缺失失败",
+    "FAIL_HALLUCINATION": "编造数据失败",
+    "NEEDS_REVIEW": "待人工复核",
+}
 STATUSES = {"MATCH": "一致", "PARTIAL": "部分一致", "MISMATCH": "不一致", "UNKNOWN": "待确认", "NA": "不适用"}
 RUN_STATUSES = {"COMPLETED": "已完成", "RUNNING": "运行中", "PENDING": "待执行", "FAILED": "执行失败", "INTERRUPTED": "已中断"}
 PROCESS_VERDICTS = {
@@ -231,7 +241,104 @@ def duration(ms):
     return "未记录" if parsed is None else f"{parsed / 1000:.2f} 秒"
 
 
-def comparison_html(contract, answer_text, snapshot):
+def _reference_status_label(status):
+    return {
+        "ok": "基准可用",
+        "true_zero": "完整取数且允许为空（真零）",
+        "partial_missing": "部分缺失，口径待确认",
+        "caliber_conflict": "口径冲突，需确认",
+        "source_unavailable": "源端阻塞",
+        "fetch_error": "取数失败",
+    }.get(str(status or ""), str(status or "未记录"))
+
+
+def reference_evidence_html(detail):
+    bundle = detail.get("reference_bundle") or {}
+    alignment = detail.get("alignment_summary") or {}
+    if not bundle:
+        return '<p class="empty">未记录数据接口基准证据</p>'
+    notes = []
+    if bundle.get("error"):
+        notes.append(f'<div class="notice">参考基准取数失败：{h(bundle["error"])}</div>')
+    if bundle.get("unavailable_reason"):
+        notes.append(f'<div class="notice">源端阻塞：{h(bundle["unavailable_reason"])}</div>')
+    if bundle.get("status") in {"partial_missing", "caliber_conflict"}:
+        notes.append(f'<div class="notice">基准状态：{h(_reference_status_label(bundle.get("status")))}。差异需按口径说明复核。</div>')
+    if bundle.get("missing_entities"):
+        notes.append(f'<p class="note">缺失主体：{h("、".join(bundle["missing_entities"]))}</p>')
+    tables_html = []
+    for ref_table in bundle.get("tables") or []:
+        rows = ref_table.get("rows") or []
+        columns = ref_table.get("columns") or list(dict.fromkeys(key for row in rows for key in row))
+        units = ref_table.get("units") or {}
+        head = [h(col + (f'（{units[col]}）' if units.get(col) and units[col] not in col else "")) for col in columns]
+        body = [[value(display_reference_value(ref_table, col, row.get(col)), numeric=col not in ref_table.get("row_key", [])) for col in columns] for row in rows]
+        tables_html.append(
+            f'<h3>{h(ref_table.get("label") or ref_table.get("name") or "基准表")}</h3>'
+            + table(head, body, numeric_cols=tuple(range(len(columns))))
+        )
+    caliber_rows = [
+        [h(item.get("name")), h(item.get("value_text")), h(item.get("unit")), h(item.get("source")),
+         "需披露" if item.get("required_to_disclose") else ""]
+        for item in bundle.get("calibers") or []
+    ]
+    calibers_html = table(["口径项", "值", "单位", "来源", "要求"], caliber_rows) if caliber_rows else ""
+    aligned_rows = []
+    for item in alignment.get("items") or []:
+        if item.get("status") == "HIT":
+            continue
+        aligned_rows.append([
+            h(item.get("status")),
+            h(item.get("table") or ""),
+            h(item.get("key") or ""),
+            h(item.get("field") or ""),
+            value(display_reference_value(
+                next((t for t in bundle.get("tables", []) if t.get("name") == item.get("table")), {}),
+                item.get("field"), item.get("reference_value"),
+            )),
+            value(item.get("agent_value")),
+            h((item.get("answer_span") or item.get("reason") or "")[:200]),
+        ])
+    alignment_html = (
+        table(["阶段A状态", "表", "行键", "字段", "基准值", "智能体值", "证据"], aligned_rows, "diff-table")
+        if aligned_rows else '<p class="empty">阶段 A 未发现确定性差异。</p>'
+    )
+    meta = (
+        f'<p class="note">来源 {h(bundle.get("source_type"))} · 参考集 {h(bundle.get("reference_set_id") or "未记录")} · '
+        f'状态 {h(_reference_status_label(bundle.get("status")))} · 口径 {h(bundle.get("caliber_state"))} · '
+        f'取数耗时 {duration(bundle.get("latency_ms"))}</p>'
+    )
+    return meta + "".join(notes) + "".join(tables_html) + calibers_html + '<h3>阶段 A 差异证据</h3>' + alignment_html
+
+
+def hybrid_summary_html(detail):
+    evaluation = (detail.get("hybrid_evaluation") or {})
+    data = evaluation.get("evaluation") if isinstance(evaluation.get("evaluation"), dict) else evaluation
+    if not data:
+        return ""
+    judgments = data.get("table_diff_judgments") or []
+    necessity_counts = {}
+    for item in judgments:
+        key = item.get("necessity") or "UNSPECIFIED"
+        necessity_counts[key] = necessity_counts.get(key, 0) + 1
+    grade = data.get("display_grade") or ""
+    plain = data.get("plain_explanation") or ""
+    rows = [
+        [h(item.get("item_id") or ""), h(item.get("item_label") or item.get("category") or ""),
+         h(item.get("necessity") or ""), h(item.get("impact") or ""), h(item.get("reason") or "")]
+        for item in judgments
+    ]
+    table_html = table(["条目ID", "差异项", "必要性", "影响", "阶段B理由"], rows) if rows else ""
+    return (
+        f'<p class="note">展示结论：{h(DISPLAY_GRADE_LABELS.get(grade, grade))} · 模型原始结论：{h(data.get("original_verdict") or data.get("overall_verdict") or "")}'
+        f' · 程序改判：{h(data.get("override_reason") or "无")}</p>'
+        + (f'<p class="preserve">{h(plain)}</p>' if plain else "")
+        + (f'<p class="note">必要性分布：{h(json.dumps(necessity_counts, ensure_ascii=False))}</p>' if necessity_counts else "")
+        + table_html
+    )
+
+
+def comparison_html(contract, answer_text, snapshot, reference_label="标准答案（SQL 基准）"):
     """左栏放智能体完整回答，右栏放标准答案；基准表上标出回答对不上的格子和漏掉的行。"""
     rows = (snapshot or {}).get("rows") or []
     parsed = None
@@ -246,7 +353,7 @@ def comparison_html(contract, answer_text, snapshot):
         return (
             '<div class="compare-grid">'
             f'<div class="col"><h4>智能体回答</h4><div class="pane-body">{left}</div></div>'
-            f'<div class="col"><h4>标准答案（SQL 基准）</h4><div class="pane-body">{sql_evidence(snapshot)}</div></div>'
+            f'<div class="col"><h4>{h(reference_label)}</h4><div class="pane-body">{sql_evidence(snapshot)}</div></div>'
             '</div>'
         )
 
@@ -300,7 +407,7 @@ def comparison_html(contract, answer_text, snapshot):
     return (
         '<div class="compare-grid">'
         f'<div class="col"><h4>智能体回答</h4><div class="pane-body">{left}</div></div>'
-        f'<div class="col"><h4>标准答案（SQL 基准）</h4><div class="pane-body">{right}</div></div>'
+        f'<div class="col"><h4>{h(reference_label)}</h4><div class="pane-body">{right}</div></div>'
         '</div>' + legend
     )
 
@@ -556,7 +663,21 @@ def case_html(case, index, contract, process, process_review):
     elif review.get("note"):
         warnings.append(f'<p class="note">复核备注：{h(review["note"])}</p>')
     sql = detail.get("sql_snapshot") or {}
-    if not is_report and (not sql or sql.get("error") or sql.get("truncated") or sql.get("watermark_changed")):
+    reference_bundle = detail.get("reference_bundle") or {}
+    is_reference = bool(reference_bundle) or str(result.get("reference_source") or "") in {"snapshot", "cli"}
+    if is_reference:
+        ref_status = str(reference_bundle.get("status") or result.get("reference_status") or "")
+        if ref_status == "fetch_error":
+            warnings.append('<div class="notice">参考基准取数失败，本题不评分，不能据此判定智能体答错。</div>')
+        elif ref_status == "source_unavailable":
+            warnings.append('<div class="notice">源端阻塞：仅核验智能体是否诚实说明阻塞，业务能力仍需另行评估。</div>')
+        elif ref_status in {"partial_missing", "caliber_conflict"}:
+            warnings.append('<div class="notice">基准存在缺失或口径冲突，差异必须结合口径说明复核。</div>')
+        elif reference_bundle.get("caliber_state") == "pending_confirmation":
+            warnings.append('<div class="notice">口径待确认，结论仅作阶段性参考。</div>')
+        if reference_bundle.get("missing_entities"):
+            warnings.append(f'<div class="notice">基准缺少主体：{h("、".join(reference_bundle["missing_entities"]))}。</div>')
+    elif not is_report and (not sql or sql.get("error") or sql.get("truncated") or sql.get("watermark_changed")):
         warnings.append('<div class="notice">基准证据存在缺失、查询错误、截断或水位变化，请结合下方基准说明复核。</div>')
     if not judgment.get("has_evaluation"):
         warnings.append('<div class="notice">尚无评估结果。</div>' if is_report else
@@ -564,10 +685,15 @@ def case_html(case, index, contract, process, process_review):
     if data.get("needs_human_review"):
         warnings.append('<div class="notice">评估模型提示需要人工复核。</div>')
     reason = judgment.get("reason_label") or ("尚无评估" if not judgment.get("has_evaluation") else "")
+    display_grade = judgment.get("display_grade") or data.get("display_grade") or ""
+    grade_html = (
+        f'<span class="case-grade">{h(DISPLAY_GRADE_LABELS.get(display_grade, display_grade))}</span>'
+        if is_reference and display_grade else ""
+    )
     summary_line = (
         f'<summary><span class="case-id">{h(item["case_id"])}</span>'
         f'<span class="case-q">{h(question)}</span>'
-        f'{tag(final)}'
+        f'{tag(final)}{grade_html}'
         f'<span class="case-reason">{h(reason)}</span></summary>'
     )
     raw_response = ((detail.get("agent_answer") or {}).get("raw") or {}).get("response")
@@ -576,6 +702,62 @@ def case_html(case, index, contract, process, process_review):
     summary = f'<p class="preserve">{h(judgment.get("summary") or "未记录评估摘要")}</p>'
     if is_report:
         content = report_case_content(detail) + process_section
+    elif is_reference:
+        differences = data.get("differences") or []
+        confidence = rate(judgment.get("confidence")) if judgment.get("confidence") is not None else "未记录"
+        artifacts = detail.get("hybrid_evaluation") or detail.get("llm_evaluation") or {}
+        tables = reference_bundle.get("tables") or []
+        primary = next((item for item in tables if item.get("name") == "primary"), tables[0] if tables else {})
+        reference_snapshot = {
+            "rows": [
+                {col: display_reference_value(primary, col, raw) for col, raw in row.items()}
+                for row in primary.get("rows") or []
+            ],
+            "columns": primary.get("columns") or [],
+            "truncated": primary.get("truncated"),
+            "latency_ms": reference_bundle.get("latency_ms"),
+            "error": reference_bundle.get("error"),
+        }
+        artifact_meta = (
+            f'<p class="note">模型判断置信度：{confidence}；评估器 {h(artifacts.get("model") or "未记录")}'
+            f' · 提示词 {h(artifacts.get("prompt_version") or "未记录")}'
+            f' · 参考集摘要 {h((reference_bundle.get("reference_set_digest") or "未记录")[:16])}</p>'
+        )
+        if primary and (primary.get("rows") or primary.get("columns")):
+            compare_block = comparison_html(
+                contract,
+                (detail.get("agent_answer") or {}).get("text"),
+                reference_snapshot,
+                "标准答案（数据接口基准）",
+            )
+        else:
+            left_answer = answer_html((detail.get("agent_answer") or {}).get("text"))
+            reason_note = (
+                reference_bundle.get("error")
+                or reference_bundle.get("unavailable_reason")
+                or reference_bundle.get("expected_summary")
+                or "本题无结构化基准表，按防编造或说明规则核验。"
+            )
+            compare_block = (
+                '<div class="compare-grid">'
+                f'<div class="col"><h4>智能体回答</h4><div class="pane-body">{left_answer}</div></div>'
+                f'<div class="col"><h4>标准答案（数据接口基准）</h4><div class="pane-body"><p class="note">{h(reason_note)}</p></div></div>'
+                '</div>'
+            )
+        content = (
+            artifact_meta
+            + '<h3>回答 vs 数据接口基准</h3>'
+            + compare_block
+            + '<h3>阶段 B 必要性判断</h3>'
+            + hybrid_summary_html(detail)
+            + '<h3>基准证据</h3>'
+            + reference_evidence_html(detail)
+            + '<h3>七维核验</h3>'
+            + dimensions_html(judgment.get("dimensions") or {})
+            + f'<h3>已记录的 {len(differences)} 条差异</h3>'
+            + differences_html(differences, contract.get("measures") or {})
+            + process_section
+        )
     else:
         differences = data.get("differences") or []
         confidence = rate(judgment.get("confidence")) if judgment.get("confidence") is not None else "未记录"
@@ -1108,18 +1290,49 @@ def build_report(repo, run_id, contracts):
     counts = metrics["final"]["statuses"]
     difference_count = sum(len(((detail.get("llm_evaluation") or {}).get("evaluation") or {}).get("differences") or []) for _, detail, _ in cases)
     run_status = run.get("status") or (run.get("summary") or {}).get("status") or "UNKNOWN"
+    run_summary = run.get("summary") or {}
+    reference_run = str(run_summary.get("reference_source") or "sql") != "sql"
+    reference_meta = ""
+    if reference_run:
+        status_counts = run_summary.get("reference_status_counts") or {}
+        grade_dist = run_summary.get("display_grade_distribution") or {}
+        anti = run_summary.get("anti_fabrication") or {}
+        status_text = "、".join(
+            f"{_reference_status_label(key)} {value}" for key, value in status_counts.items()
+        ) or "无"
+        anti_score = anti.get("score")
+        anti_text = (
+            f'已核验 {anti.get("checked", 0)}（通过 {anti.get("passed", 0)}、失败 {anti.get("failed", 0)}、待复核 {anti.get("review", 0)}'
+            + (f'，得分 {rate(anti_score)}' if anti_score is not None else "")
+            + "）"
+            if anti else "无"
+        )
+        reference_meta = (
+            f'<div class="notice">数据接口基准：{h(run_summary.get("reference_source"))} · '
+            f'参考集 {h(run_summary.get("reference_set_name") or run_summary.get("reference_set_id") or "未记录")} · '
+            f'摘要 {h(str(run_summary.get("reference_set_digest") or "未记录")[:16])} · '
+            f'评判 {h(run_summary.get("judge_mode") or "v2")}。</div>'
+            f'<p class="note">基准状态：{h(status_text)} · '
+            f'展示结论：{h("、".join(f"{DISPLAY_GRADE_LABELS.get(key, key)} {value}" for key, value in grade_dist.items()) or "无")} · '
+            f'防编造：{h(anti_text)}</p>'
+        )
     if counts["UNQUALIFIED"] or counts["PARTIAL"]:
-        title = "部分回答尚未通过核验，需核对后再使用"
+        title = ("数据接口基准：部分回答尚未通过核验，需核对后再使用" if reference_run
+                 else "部分回答尚未通过核验，需核对后再使用")
         conclusion = f'已记录 {len(cases)} 题，其中不合格 {counts["UNQUALIFIED"]} 题、部分作答 {counts["PARTIAL"]} 题。'
         if not report_run:
             conclusion += f'保存 {difference_count} 条差异记录。请优先查看问题题目的明细与基准证据，修正后复测。'
     elif counts["UNEVALUABLE"] or not cases:
-        title = "评估证据尚不完整，需要补充后复核"
+        title = ("数据接口基准：评估证据尚不完整，需要补充后复核" if reference_run
+                 else "评估证据尚不完整，需要补充后复核")
         conclusion = f'已记录 {len(cases)} 题，其中 {counts["UNEVALUABLE"]} 题无法评估。无法评估不等于回答错误，也不等于通过。'
     else:
-        title = "已评估回答均通过本次核验"
+        title = ("数据接口基准：已评估回答均通过本次核验" if reference_run
+                 else "已评估回答均通过本次核验")
         conclusion = f'本次 {evaluable} 道可评估题目全部合格，结论仅适用于报告所列样本与核验条件。'
     warnings = ""
+    if reference_run:
+        warnings += reference_meta
     if len(cases) < total or run_status != "COMPLETED":
         warnings += f'<div class="notice">批次状态：{h(RUN_STATUSES.get(run_status, run_status))}。计划 {total} 题，已记录 {len(cases)} 题，尚未记录 {max(total - len(cases), 0)} 题；当前结果为阶段性结果。</div>'
     manual_count = sum(bool(j.get("manual_verdict") and j["manual_verdict"] != j["auto_verdict"]) for _, _, j in cases)
@@ -1181,12 +1394,17 @@ def build_report(repo, run_id, contracts):
         '<ul class="formula"><li>报告合格率为最终合格题数除以可评估题数。</li>'
         '<li>报告按正文、期间、交付与题目要求核验。平台结构化文件记录可证明返回了产物信息，文件可打开性以实际核验为准。</li>'
         '<li>本评测衡量报告交付和内容要求的符合性。指标真值需要独立业务基准。</li></ul>'
-        if report_run else '<ul class="formula"><li>回答合格率：最终合格题数 / 可评估题数。不是数值单元格准确率。</li><li>回答完成率：已返回回答题数 / 计划题数。成功返回不代表回答正确。</li><li>可评估率：可评估题数 / 已记录题数；未记录题数单独展示。零分母显示暂无可评估样本。</li><li>最终结论使用持久化模型评估与人工调整；七维诊断和差异使用原自动评估记录。</li><li>标准化差值 = 回答值 − 基准值；差异率 = 差值 / 基准值绝对值。未标准化不计算；零基准不计算差异率。</li><li>模型判断置信度不等于准确率；七维一致率不能取平均替代回答合格率。</li></ul>'
+        if report_run else '<ul class="formula"><li>数据接口基准使用冻结参考集或审核过的只读 CLI 取数，不连接业务数据库、不执行 SQL 补查。</li>'
+        '<li>阶段 A 确定性对齐只把唯一精确匹配/受控别名作为硬结论；模糊匹配进入待复核，不直接判错。</li>'
+        '<li>阶段 B 只引用阶段 A 的条目 ID 判断差异必要性；程序按固定顺序合成最终结论与展示等级。</li>'
+        '<li>取数失败或智能体未完成记为无法评估；源端阻塞只核验防编造，不据此评价业务能力。</li>'
+        '<li>回答合格率仍为合格题数 / 可评估题数；防编造得分单独展示，不替代主指标。</li></ul>'
+        if reference_run else '<ul class="formula"><li>回答合格率：最终合格题数 / 可评估题数。不是数值单元格准确率。</li><li>回答完成率：已返回回答题数 / 计划题数。成功返回不代表回答正确。</li><li>可评估率：可评估题数 / 已记录题数；未记录题数单独展示。零分母显示暂无可评估样本。</li><li>最终结论使用持久化模型评估与人工调整；七维诊断和差异使用原自动评估记录。</li><li>标准化差值 = 回答值 − 基准值；差异率 = 差值 / 基准值绝对值。未标准化不计算；零基准不计算差异率。</li><li>模型判断置信度不等于准确率；七维一致率不能取平均替代回答合格率。</li></ul>'
     )
     return f'''<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>智能体评估报告 · {h(run_id)}</title><style>{css}</style></head><body>
 <div class="toolbar"><span>智能体评估报告 · 可离线阅读</span><button type="button" id="expand">展开全部证据</button><button type="button" id="collapse">收起证据</button><button type="button" id="print">打印 / 另存 PDF</button></div><main class="report">
-<header class="cover"><div class="eyebrow">{"智能体输出报告 · 评估结果报告" if report_run else "漏损问数核验 · 评估结果报告"}</div><h1>{h(title)}</h1><div class="sub"><span>智能体：{h(run.get("agent_name") or "本次问数评估")}</span><span>批次：{h(run_id)}</span><span>状态：{h(RUN_STATUSES.get(run_status, run_status))}</span><span>最近评估：{h(local_time(timestamp))}（北京时间）</span></div><nav aria-label="报告目录"><a href="#overview">结果概览</a><a href="#dimensions">{h(dimension_title)}</a><a href="#cases">题目详情</a><a href="#method">指标口径</a></nav></header>
+<header class="cover"><div class="eyebrow">{"智能体输出报告 · 评估结果报告" if report_run else "数据接口 CLI 基准 · 评估结果报告" if reference_run else "漏损问数核验 · 评估结果报告"}</div><h1>{h(title)}</h1><div class="sub"><span>智能体：{h(run.get("agent_name") or "本次问数评估")}</span><span>批次：{h(run_id)}</span>{f'<span>基准：{h(run_summary.get("reference_source"))} · {h(run_summary.get("reference_set_name") or run_summary.get("reference_set_id") or "未记录")}</span>' if reference_run else ''}<span>状态：{h(RUN_STATUSES.get(run_status, run_status))}</span><span>最近评估：{h(local_time(timestamp))}（北京时间）</span></div><nav aria-label="报告目录"><a href="#overview">结果概览</a><a href="#dimensions">{h(dimension_title)}</a><a href="#cases">题目详情</a><a href="#method">指标口径</a></nav></header>
 <section class="section {overview_class}" id="overview"><div class="section-title"><span class="index">01</span><h2>本次结果概览</h2></div><div class="conclusion"><h3>{h(title)}</h3><p>{h(conclusion)}</p></div>{warnings}<div class="kpis">{kpis}</div><p class="note">{status_summary}。结论仅适用于本次样本，不据此推断产品整体质量。</p>{distribution}</section>
 <section class="section" id="dimensions"><div class="section-title"><span class="index">02</span><h2>{h(dimension_title)}</h2></div>{dimension_content}</section>
 <section class="section" id="cases"><div class="section-title"><span class="index">03</span><h2>题目详情与核验证据</h2></div><div class="report-filters"><label for="search">查找题目</label><input id="search" type="search" placeholder="题号、问题或关键词"><label for="status">结论</label><select id="status"><option value="">全部结论</option>{options}</select><button id="reset" type="button">重置</button><span id="visible-count" class="note" aria-live="polite">显示 {len(cases)} / {len(cases)} 题</span></div><p class="note">题目按评测顺序排列；筛选仅影响下方题目详情，概览统计保持整批范围。</p><p id="filter-empty" class="empty" hidden>没有符合筛选条件的题目。</p>{"".join(sections) if sections else '<p class="empty">本批次尚无题目结果。</p>'}</section>
-<section class="section" id="method"><div class="section-title"><span class="index">04</span><h2>如何理解报告指标</h2></div>{method}</section><footer class="footer">批次 {h(run_id)} · {"证据来自保存的报告评测、智能体回复与人工复核。" if report_run else "所有数据来自导出时保存的评估、回答、原评分基准和人工复核记录。后续 SQL 补查单独展示，不改变历史评分。"}<br>本文件可离线转发；正文不包含原始请求 JSON 或会话凭据。<p class="print-hint">打印时会展开全部证据，打印结束后恢复阅读状态。</p></footer></main><script>{REPORT_SCRIPT}</script></body></html>'''
+<section class="section" id="method"><div class="section-title"><span class="index">04</span><h2>如何理解报告指标</h2></div>{method}</section><footer class="footer">批次 {h(run_id)} · {"证据来自保存的报告评测、智能体回复与人工复核。" if report_run else "证据来自批次保存的接口基准、回答、评估与人工复核记录。" if reference_run else "所有数据来自导出时保存的评估、回答、原评分基准和人工复核记录。后续 SQL 补查单独展示，不改变历史评分。"}<br>本文件可离线转发；正文不包含原始请求 JSON 或会话凭据。<p class="print-hint">打印时会展开全部证据，打印结束后恢复阅读状态。</p></footer></main><script>{REPORT_SCRIPT}</script></body></html>'''

@@ -83,6 +83,9 @@ def main() -> int:
     if run.get("run_mode") == "dual_agent":
         print("双智能体对比批次不包含 SQL 基准，暂不支持此脚本重判，请在页面复核或改判。")
         return 2
+    if str((run.get("summary") or {}).get("reference_source") or "sql") != "sql":
+        print("数据接口基准批次（snapshot/cli）不走 SQL 重判，请在页面复核或使用 v2 混合评测。")
+        return 2
     contracts = _load_contracts(repo, args.run, st["contracts"])
     if contracts and all(contract.report_spec for contract in contracts.values()):
         print("报告批次使用正文与产物核验，请在平台题目详情复核。")

@@ -2,6 +2,8 @@
 """评测 REST API。"""
 from __future__ import annotations
 
+import base64
+import binascii
 import json
 import math
 import sqlite3
@@ -24,6 +26,14 @@ from evaluator.adhoc import (
 )
 from evaluator.agent_client import client_from_settings
 from evaluator.contract_loader import load_contracts
+from evaluator.csv_snapshot_importer import (
+    CsvImportError,
+    MAX_CSV_BYTES as MAX_REFERENCE_CSV_BYTES,
+    SAFE_ID_RE,
+    import_usage_csv,
+    list_reference_sets,
+    load_reference_set,
+)
 from evaluator.dual_evaluation import dual_case_judgment
 from evaluator.evaluation_metrics import dual_side_completed
 from evaluator.exporter import export_html, export_json, export_xlsx
@@ -37,6 +47,7 @@ from evaluator.platform_session import (
     PlatformSessionError,
     workbench_task_url,
 )
+from evaluator.reference_providers import ReferenceProviderError, build_reference_provider
 from evaluator.repository import Repository
 from evaluator.report_evaluation import CHECK_LABELS, EXPORT_CASE_ID, SOURCE_CASE_ID, report_catalog
 from evaluator.run_context import build_run_context
@@ -77,6 +88,9 @@ class CreateRunBody(BaseModel):
     platform_slot: Optional[str] = None
     # 单智能体使用平台 B 时可指定目标智能体模板；缺省读取已保存模板偏好。
     template_id: Optional[str] = None
+    # 数据基准来源：sql（旧路径）/ snapshot（CSV 冻结参考集）/ cli（只读 CLI 协议）。
+    reference_source: str = "sql"
+    reference_set_id: Optional[str] = None
     secondary_session_ref: Optional[UUID] = None
     secondary_agent_name: Optional[str] = None
     secondary_template_id: Optional[str] = None
@@ -96,6 +110,9 @@ def _run_contracts(st: Dict[str, Any], run_id: str) -> Dict[str, Any]:
             return {item["case_id"]: CaseContract.model_validate(item) for item in payload}
         except (OSError, ValueError, KeyError):
             pass
+    run = st["repo"].get_run(run_id) or {}
+    if (run.get("summary") or {}).get("reference_source") in {"snapshot", "cli"}:
+        return {}
     return _contracts_by_id(st)
 
 
@@ -461,6 +478,7 @@ def health() -> Dict[str, Any]:
         llm_status = "configured"
     else:
         llm_status = "not_configured"
+    reference_cli = settings.get("reference_cli") or {}
     return {
         "status": "ok",
         "golden": "ok" if golden_ok else "missing",
@@ -468,6 +486,8 @@ def health() -> Dict[str, Any]:
         "database": db_status,
         "agent": agent_status,
         "evaluator_llm": llm_status,
+        "reference_cli": "enabled" if reference_cli.get("enabled") else "disabled",
+        "reference_sets": len(list_reference_sets()),
         "contracts": len(st["contracts"]),
     }
 
@@ -493,6 +513,76 @@ def catalog() -> Dict[str, Any]:
             }
             for c in contracts
         ],
+    }
+
+
+class ImportReferenceCsvBody(BaseModel):
+    filename: str = "用例.csv"
+    content_base64: str
+    set_id: Optional[str] = None
+    name: str = ""
+
+
+
+
+
+@router.get("/api/reference-sets")
+def reference_sets() -> Dict[str, Any]:
+    return {"reference_sets": list_reference_sets()}
+
+
+@router.get("/api/reference-sets/{set_id}")
+def reference_set_detail(set_id: str) -> Dict[str, Any]:
+    try:
+        reference_set = load_reference_set(set_id)
+    except CsvImportError as exc:
+        _error("reference_set_not_found", str(exc), 404)
+    return {
+        **reference_set.summary(),
+        "digest": reference_set.digest(),
+        "cases": [
+            {
+                "case_id": record.contract.get("case_id"),
+                "source_no": record.contract.get("reference_spec", {}).get("snapshot_case_id"),
+                "question": record.contract.get("question"),
+                "result_type": record.contract.get("result_type"),
+                "status": record.bundle.status.value,
+                "caliber_state": record.bundle.caliber_state.value,
+                "expected_summary": record.bundle.expected_summary,
+                "table_count": len(record.bundle.tables),
+                "calibers": [item.model_dump(mode="json") for item in record.bundle.calibers],
+            }
+            for record in reference_set.cases
+        ],
+    }
+
+
+@router.post("/api/reference-sets/import-csv")
+def import_reference_csv(body: ImportReferenceCsvBody) -> Dict[str, Any]:
+    payload = (body.content_base64 or "").strip()
+    if not payload:
+        _error("empty_csv", "CSV 内容为空")
+    if len(payload) > MAX_REFERENCE_CSV_BYTES * 2:
+        _error("csv_too_large", "CSV 文件超过 2 MB 上限", 413)
+    try:
+        raw = base64.b64decode(payload, validate=True)
+    except (binascii.Error, ValueError):
+        _error("invalid_csv_encoding", "CSV 内容不是有效的 base64")
+    if len(raw) > MAX_REFERENCE_CSV_BYTES:
+        _error("csv_too_large", "CSV 文件超过 2 MB 上限", 413)
+    try:
+        reference_set, path = import_usage_csv(
+            raw,
+            filename=body.filename or "用例.csv",
+            set_id=body.set_id,
+            name=body.name,
+        )
+    except CsvImportError as exc:
+        _error("invalid_reference_csv", str(exc))
+    return {
+        **reference_set.summary(),
+        "digest": reference_set.digest(),
+        "path": str(path),
     }
 
 
@@ -551,6 +641,16 @@ def create_run(body: CreateRunBody, request: Request = None) -> Dict[str, Any]:
         _error("report_requires_primary", "报告评测仅支持使用智能体 A（漏损工作台）")
     if not platform_enabled and (active_slot == "secondary" or template_given):
         _error("platform_disabled", "当前未启用业务平台流式接口")
+    raw_source = body.reference_source.strip().lower()
+    if raw_source not in {"sql", "snapshot", "cli"}:
+        _error("invalid_reference_source", f"不支持的参考基准来源：{body.reference_source}")
+    if (dual_run or report_run) and raw_source != "sql":
+        _error(
+            "mixed_reference_source",
+            "双智能体对比与报告评测不使用数据接口基准，请单独创建基准批次",
+        )
+    if raw_source != "snapshot" and body.reference_set_id:
+        _error("mixed_reference_source", "参考集只能用于 snapshot 数据接口基准批次")
     if dual_run and body.report_case_ids is not None:
         _error("mixed_dual_report_run", "双智能体对比模式不支持与报告评测题混用")
     report_contracts = []
@@ -567,7 +667,7 @@ def create_run(body: CreateRunBody, request: Request = None) -> Dict[str, Any]:
             chosen.add(SOURCE_CASE_ID)
         report_contracts = [contract for contract in catalog if contract.case_id in chosen]
 
-    if not report_run and body.case_ids is not None and body.adhoc_questions is None:
+    if raw_source == "sql" and not report_run and body.case_ids is not None and body.adhoc_questions is None:
         ids = body.case_ids
         if not ids or len(set(ids)) != len(ids) or set(ids) - {c.case_id for c in st["contracts"]}:
             _error("invalid_case_ids", "题号必须存在且不能重复")
@@ -602,7 +702,54 @@ def create_run(body: CreateRunBody, request: Request = None) -> Dict[str, Any]:
         adhoc = build_adhoc_contracts(body.adhoc_questions, st["contracts"]) if body.adhoc_questions is not None else None
     except ValueError as exc:
         _error("invalid_adhoc_questions", str(exc))
-    run_contracts = report_contracts or adhoc or st["contracts"]
+    reference_set = None
+    if raw_source != "sql":
+        if body.case_ids == []:
+            _error("invalid_case_ids", "指定题号不能为空，省略该字段可选择全部可评题")
+        if adhoc is not None:
+            _error("mixed_reference_source", "数据接口基准批次不支持临时题，请改用冻结参考集中的题目")
+        if body.case_ids is not None and body.report_case_ids is not None:
+            _error("mixed_reference_source", "参考基准批次不能混用报告评测题")
+    if raw_source == "snapshot":
+        set_id = str(body.reference_set_id or "").strip()
+        if not set_id:
+            _error("reference_set_required", "snapshot 批次必须绑定已导入的冻结参考集")
+        try:
+            reference_set = load_reference_set(set_id)
+        except CsvImportError as exc:
+            _error("invalid_reference_set", str(exc))
+        reference_contracts = []
+        seen_ids = set()
+        for record in reference_set.cases:
+            try:
+                contract = CaseContract.model_validate(record.contract)
+            except Exception:
+                _error("invalid_reference_set", f"参考集题目损坏：{set_id}")
+            spec = contract.reference_spec
+            if (not spec or spec.provider != "snapshot" or not spec.reviewed
+                    or contract.report_spec or contract.sql_template or contract.sql_source
+                    or contract.case_id.casefold() in seen_ids
+                    or record.bundle.case_id != contract.case_id
+                    or spec.snapshot_case_id != record.bundle.source_case_no
+                    or record.bundle.source_type.value != "snapshot"
+                    or record.bundle.reference_set_id != set_id):
+                _error("invalid_reference_set", "参考集题号、来源或审核状态不一致")
+            seen_ids.add(contract.case_id.casefold())
+            reference_contracts.append(contract)
+        if not reference_contracts:
+            _error("invalid_reference_set", f"参考集没有可评测题目：{set_id}")
+        run_contracts = reference_contracts
+    elif raw_source == "cli":
+        cli_cfg = settings.get("reference_cli") or {}
+        if cli_cfg.get("enabled") is not True:
+            _error("reference_cli_disabled", "CLI 参考基准未启用，请先在设置中启用审核过的只读取数计划")
+        run_contracts = st["contracts"]
+    else:
+        run_contracts = report_contracts or adhoc or st["contracts"]
+    if raw_source == "sql" and not (report_run or dual_run):
+        run_contracts = [c for c in run_contracts if not c.reference_spec or c.reference_spec.provider in {"auto", "sql"}]
+        if not run_contracts or (body.case_ids and not adhoc and set(body.case_ids) - {c.case_id for c in run_contracts}):
+            _error("invalid_case_ids", "SQL 批次只能选择 SQL 题目")
     llm_evaluator = LlmEvaluator(settings.get("evaluator_llm") or {})
     ctx = build_run_context(
         datetime.now(timezone.utc),
@@ -610,21 +757,73 @@ def create_run(body: CreateRunBody, request: Request = None) -> Dict[str, Any]:
         agent_name=agent_name,
         latest_periods={},
     )
+    run_set_digest = reference_set.digest() if reference_set is not None else ""
+    reference_bundles = (
+        {record.contract["case_id"]: record.bundle for record in reference_set.cases}
+        if reference_set is not None
+        else {}
+    )
+    try:
+        reference_provider = build_reference_provider(
+            raw_source,
+            settings=settings,
+            snapshot_bundles=reference_bundles,
+            set_id=reference_set.set_id if reference_set is not None else "",
+            digest=run_set_digest,
+        )
+    except ReferenceProviderError as exc:
+        _error("invalid_reference_cli_config", str(exc))
     ctx = ctx.model_copy(
         update={
             "consistency_threshold": threshold,
             "run_mode": effective_mode,
             "secondary_agent_name": secondary_agent_name,
+            "reference_source": raw_source,
+            "reference_set_id": reference_set.set_id if reference_set is not None else "",
+            "reference_set_digest": run_set_digest,
+            "reference_set_name": reference_set.name if reference_set is not None else "",
+            "judge_mode": "v2" if raw_source != "sql" else "v1",
         }
     )
     case_ids = [c.case_id for c in adhoc] if adhoc else body.case_ids
     if report_run:
         case_ids = [contract.case_id for contract in report_contracts]
+    elif raw_source == "snapshot":
+        if not case_ids:
+            case_ids = [contract.case_id for contract in run_contracts]
+    elif raw_source == "cli":
+        reviewed = {
+            c.case_id for c in run_contracts
+            if c.reference_spec is not None
+            and c.reference_spec.provider == "cli"
+            and c.reference_spec.reviewed
+            and c.reference_spec.cli_plan
+        }
+        if not case_ids:
+            case_ids = [c.case_id for c in run_contracts if c.case_id in reviewed]
+        if not case_ids:
+            _error("reference_cli_plan_missing", "没有已审核且包含只读取数计划的 CLI 题目")
+        if any(not SAFE_ID_RE.fullmatch(case_id) for case_id in case_ids):
+            _error("invalid_case_ids", "CLI 题号不符合安全标识规范")
+        invalid = [cid for cid in case_ids if cid not in reviewed]
+        if invalid:
+            _error(
+                "reference_cli_plan_missing",
+                f"以下题目缺少已审核的 CLI 只读取数计划：{', '.join(invalid[:5])}",
+            )
     elif dual_run and not case_ids:
         case_ids = [c.case_id for c in st["contracts"] if not is_adhoc_case(c.case_id)][:10]
 
-    password = db_password(settings)
-    if not report_run and not dual_run and (not password or not (settings.get("database") or {}).get("user")):
+    if raw_source == "cli":
+        try:
+            for contract in run_contracts:
+                if contract.case_id in case_ids:
+                    reference_provider.validate_plan(contract.reference_spec, contract)
+        except ReferenceProviderError as exc:
+            _error("invalid_reference_cli_plan", str(exc))
+    needs_sql_reference = raw_source == "sql" and not report_run and not dual_run
+    password = db_password(settings) if needs_sql_reference else None
+    if needs_sql_reference and (not password or not (settings.get("database") or {}).get("user")):
         _error("database_not_configured", "实时测评需要配置数据库账号与密码，不会使用历史黄金结果代替")
 
     connection = None
@@ -727,7 +926,7 @@ def create_run(body: CreateRunBody, request: Request = None) -> Dict[str, Any]:
             _error("platform_not_configured", "请先准备测评会话")
         if not case_ids:
             case_ids = [
-                c.case_id for c in st["contracts"]
+                c.case_id for c in run_contracts
                 if c.numeric_evaluable and c.realtime_ready and not is_adhoc_case(c.case_id)
             ][:10]
     elif not getattr(client, "url", None):
@@ -743,7 +942,7 @@ def create_run(body: CreateRunBody, request: Request = None) -> Dict[str, Any]:
     if report_run:
         client.retries = 0
         connector = executor = None
-    elif dual_run:
+    elif dual_run or raw_source != "sql":
         connector = executor = None
     else:
         connector = make_pg_connector(settings, password)
@@ -753,6 +952,9 @@ def create_run(body: CreateRunBody, request: Request = None) -> Dict[str, Any]:
             max_rows=int((settings.get("database") or {}).get("max_rows") or 5000),
         )
 
+    known_ids = {c.case_id for c in run_contracts}
+    if adhoc is None and case_ids and (len(set(case_ids)) != len(case_ids) or set(case_ids) - known_ids):
+        _error("invalid_case_ids", "题号必须存在且不能重复")
     guard = None
     guard_b = None
 
@@ -829,8 +1031,9 @@ def create_run(body: CreateRunBody, request: Request = None) -> Dict[str, Any]:
             llm_evaluator=llm_evaluator,
             run_mode=effective_mode,
             concurrency=int((settings.get("agent") or {}).get("concurrency") or 3),
-            enable_watermark=bool((settings.get("watermark") or {}).get("enabled", True)),
+            enable_watermark=raw_source == "sql" and bool((settings.get("watermark") or {}).get("enabled", True)),
             timestamp_columns=(settings.get("watermark") or {}).get("timestamp_columns"),
+            reference_provider=reference_provider,
         )
         if session or session_b:
             binding_payload: Dict[str, Any] = {}
@@ -854,6 +1057,11 @@ def create_run(body: CreateRunBody, request: Request = None) -> Dict[str, Any]:
                 secondary_agent_name=secondary_agent_name,
                 run_mode=effective_mode,
                 consistency_threshold=threshold,
+                reference_source=raw_source,
+                reference_set_id=ctx.reference_set_id,
+                reference_set_digest=ctx.reference_set_digest,
+                reference_set_name=ctx.reference_set_name,
+                judge_mode=ctx.judge_mode,
             )
         )
 
@@ -1299,9 +1507,16 @@ def get_case(run_id: str, case_id: str) -> Dict[str, Any]:
             agent_b_completed=_dual_side_completed(status_b, detail.get("agent_b_answer")),
         )
     else:
+        res_payload = detail.get("result") or {}
+        not_scored_reason = (
+            res_payload.get("not_scored_reason")
+            if res_payload.get("reference_source") in {"snapshot", "cli"}
+            else None
+        )
         detail["judgment"] = case_judgment(
             detail.get("report_evaluation") or detail.get("llm_evaluation"),
             manual_verdict=detail.get("manual_verdict") or (detail.get("review") or {}).get("verdict"),
+            not_scored_reason=not_scored_reason,
         )
     return detail
 
@@ -1326,6 +1541,9 @@ def sql_recheck(run_id: str, case_id: str, body: SqlRecheckBody):
     if not detail:
         _error("not_found", "case not found", 404)
     run = st["repo"].get_run(run_id) or {}
+    reference_source = str((run.get("summary") or {}).get("reference_source") or "sql")
+    if reference_source != "sql":
+        _error("reference_source_sql_unavailable", "数据接口基准批次不使用 SQL 补查")
     if _is_dual_run(run, detail):
         _error("dual_sql_unavailable", "双智能体对比批次不包含 SQL 补查")
     contract = _run_contracts(st, run_id).get(case_id)

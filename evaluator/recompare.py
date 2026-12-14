@@ -154,6 +154,13 @@ def replay_runtime(
     rows: List[Dict[str, Any]] = []
     skipped: List[Dict[str, str]] = []
     for run_dir in run_dirs:
+        run_context = _read_json(run_dir / "run_context.json") or {}
+        if (str(run_context.get("reference_source") or "sql") != "sql"
+                or any((run_dir / "cases").glob("*/reference_bundle.json"))):
+            skipped.append(
+                {"run_id": run_dir.name, "reason": "数据接口基准批次（snapshot/cli）不走 SQL 回放"}
+            )
+            continue
         contracts = _load_contracts(run_dir / "contracts_snapshot.json")
         if not contracts:
             skipped.append({"run_id": run_dir.name, "reason": "缺少 contracts_snapshot.json"})
