@@ -43,7 +43,7 @@ from evaluator.platform_session import (
     PlatformSessionError,
     workbench_task_url,
 )
-from evaluator.reference_providers import build_reference_provider
+from evaluator.reference_providers import ReferenceProviderError, build_reference_provider
 from evaluator.repository import Repository
 from evaluator.report_evaluation import CHECK_LABELS, EXPORT_CASE_ID, SOURCE_CASE_ID, report_catalog
 from evaluator.run_context import build_run_context
@@ -714,13 +714,16 @@ def create_run(body: CreateRunBody, request: Request = None) -> Dict[str, Any]:
         if reference_set is not None
         else {}
     )
-    reference_provider = build_reference_provider(
-        raw_source,
-        settings=settings,
-        snapshot_bundles=reference_bundles,
-        set_id=reference_set.set_id if reference_set is not None else "",
-        digest=run_set_digest,
-    )
+    try:
+        reference_provider = build_reference_provider(
+            raw_source,
+            settings=settings,
+            snapshot_bundles=reference_bundles,
+            set_id=reference_set.set_id if reference_set is not None else "",
+            digest=run_set_digest,
+        )
+    except ReferenceProviderError as exc:
+        _error("invalid_reference_cli_config", str(exc))
     ctx = ctx.model_copy(
         update={
             "consistency_threshold": threshold,
@@ -1417,9 +1420,16 @@ def get_case(run_id: str, case_id: str) -> Dict[str, Any]:
             agent_b_completed=_dual_side_completed(status_b, detail.get("agent_b_answer")),
         )
     else:
+        res_payload = detail.get("result") or {}
+        not_scored_reason = (
+            res_payload.get("not_scored_reason")
+            if res_payload.get("reference_source") in {"snapshot", "cli"}
+            else None
+        )
         detail["judgment"] = case_judgment(
             detail.get("report_evaluation") or detail.get("llm_evaluation"),
             manual_verdict=detail.get("manual_verdict") or (detail.get("review") or {}).get("verdict"),
+            not_scored_reason=not_scored_reason,
         )
     return detail
 

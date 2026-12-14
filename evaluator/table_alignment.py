@@ -45,7 +45,7 @@ PERIOD_KEY_HINTS = ("统计期", "期间", "月份", "年月", "日期", "区间
 TOTAL_TOKENS = ("合计", "总计", "总数", "小计", "全部合计")
 MISSING_PHRASES = (
     "查不到", "查询不到", "无数据", "没有数据", "接口无数据", "暂无数据", "未能获取",
-    "无法查询", "数据缺失", "未返回", "取不到", "没有返回", "结果为空",
+    "无法查询", "数据缺失", "未返回", "取不到", "没有返回",
 )
 REFUSAL_PHRASES = (
     "不可用", "无法获取", "无法查询", "未提供", "缺少字段", "无该接口", "不能判定",
@@ -524,11 +524,12 @@ def _select_agent_number(raw: str, ref_unit: str, scale: str) -> Tuple[Optional[
         value = Decimal(number.replace(",", ""))
     except InvalidOperation:
         return None, unit, False, False
-    unit_info, factor, explicit = _agent_unit(unit + text)
-    if unit and unit_info:
-        value *= factor
-        unit = unit_info
-    elif not unit:
+    if unit:
+        unit_info, factor, explicit = _agent_unit(unit)
+        if unit_info:
+            value *= factor
+            unit = unit_info
+    else:
         unit_info, factor, explicit = _agent_unit(text)
         if explicit:
             value *= factor
@@ -616,9 +617,16 @@ def _compare_numeric(
             "reason": "" if ok else "计数不一致",
             "tolerance_note": "按精确匹配",
         }
-    # 文本数字精度：答案精度低于基准展示精度时，必须与基准按答案精度四舍五入一致。
+    # 文本数字精度：答案精度低于基准展示精度时，必须与基准按答案精度四舍五入一致，
+    # 且不允许通过粗粒度取整（如 4.41% 写成 4%）掩盖明显偏差。
     agent_places = _decimals(agent_raw.split("%")[0])
-    if agent_places < ref_places:
+    eps = Decimal(str(tolerance or 0))
+    conversion = Decimal(1)
+    if agent_unit == "万":
+        conversion = Decimal(10000)
+    elif agent_unit == "亿":
+        conversion = Decimal(100000000)
+    if conversion == 1 and agent_places < ref_places:
         rounded = _quantize(ref_display, agent_places)
         if agent_value != rounded:
             return {
@@ -626,17 +634,17 @@ def _compare_numeric(
                 "delta": delta, "reason": f"精度不足：基准按 {agent_places} 位应为 {_decimal_str(rounded)}",
                 "tolerance_note": "拒绝用降精度掩盖偏差",
             }
-        # 正确四舍五入即命中
+        # 仅当按至少 2 位常规精度四舍五入（如 40.625%→40.63%、4.975%→4.98%、0.565pp→0.57pp）或误差在容差内才直接命中
+        if agent_places >= 2 or abs(delta) <= eps + Decimal("1e-9"):
+            return {
+                "status": "HIT", "ref": ref_display, "agent": agent_value, "delta": delta,
+                "reason": "", "tolerance_note": "按答案精度四舍五入一致",
+            }
         return {
-            "status": "HIT", "ref": ref_display, "agent": agent_value, "delta": delta,
-            "reason": "", "tolerance_note": "按答案精度四舍五入一致",
+            "status": "DEVIATED", "ref": ref_display, "agent": agent_value,
+            "delta": delta, "reason": f"精度过低：基准为 {_decimal_str(ref_display)}，答案仅保留 {agent_places} 位",
+            "tolerance_note": "拒绝用降精度掩盖偏差",
         }
-    eps = Decimal(str(tolerance or 0))
-    conversion = Decimal(1)
-    if agent_unit == "万":
-        conversion = Decimal(10000)
-    elif agent_unit == "亿":
-        conversion = Decimal(100000000)
     granularity = Decimal(1).scaleb(-agent_places) * conversion if agent_places >= 0 else Decimal(0)
     if granularity > 0:
         eps = max(eps, granularity / Decimal(2))
@@ -1005,9 +1013,9 @@ def _align_table(
                     reason=outcome.get("reason", ""),
                 )
                 result["deviated"].append(item)
-        # 正文与表格冲突：保留双方证据
-        if agent_row is not None:
-            _prose_conflicts(ctx, table, ref_row, field, agent_row, metric_map, result)
+            # 正文与表格冲突：逐字段检查并保留双方证据
+            if agent_row is not None:
+                _prose_conflicts(ctx, table, ref_row, field, agent_row, metric_map, result)
 
     # 多出列
     if block:
@@ -1281,9 +1289,17 @@ def _signals(ctx: _AlignContext) -> AlignmentSignals:
 
     if status == ReferenceStatus.TRUE_ZERO:
         zero = bool(ZERO_RE.search(text))
-        missing = any(phrase in text for phrase in MISSING_PHRASES)
+        missing = False
+        for phrase in MISSING_PHRASES:
+            for match in re.finditer(re.escape(phrase), text):
+                prefix = text[max(0, match.start() - 6):match.start()]
+                if not re.search(r"(?:非|不是|并非|不属于)$", prefix):
+                    missing = True
+                    break
+            if missing:
+                break
         signals.true_zero_expressed = zero
-        signals.confused_zero_with_missing = bool(missing and (zero or not zero))
+        signals.confused_zero_with_missing = bool(missing)
 
     if bundle.missing_entities:
         disclosed: Dict[str, bool] = {}

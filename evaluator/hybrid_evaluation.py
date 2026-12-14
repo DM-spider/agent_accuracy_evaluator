@@ -1119,19 +1119,21 @@ class HybridJudge:
         try:
             result, notes = coerce_hybrid_payload(payload, alignment, answer_text)
         except HybridPayloadError as exc:
+            payload_dict = payload if isinstance(payload, dict) else {}
             result, extra = _review_result(
                 alignment, bundle, "LLM_RESPONSE_INVALID", str(exc),
                 extra_codes=["LLM_RESPONSE_INVALID"],
-                original_verdict=str(payload.get("overall_verdict") or ""),
-                original_summary=str(payload.get("summary") or ""),
+                original_verdict=str(payload_dict.get("overall_verdict") or ""),
+                original_summary=str(payload_dict.get("summary") or ""),
             )
-            return self._artifact(result, bundle, input_hash, started, notes + extra, error=str(exc), payload=payload)
+            return self._artifact(result, bundle, input_hash, started, extra, error=str(exc), payload=payload_dict or None)
         except Exception as exc:
+            payload_dict = payload if isinstance(payload, dict) else {}
             result, extra = _review_result(
                 alignment, bundle, "LLM_RESPONSE_INVALID", f"模型结构非法：{type(exc).__name__}",
                 extra_codes=["LLM_RESPONSE_INVALID"],
             )
-            return self._artifact(result, bundle, input_hash, started, notes + extra, error=type(exc).__name__, payload=payload)
+            return self._artifact(result, bundle, input_hash, started, extra, error=type(exc).__name__, payload=payload_dict or None)
         result, guard_notes = apply_hybrid_safety_guard(
             bundle, alignment, result, contract,
             answer_text=answer_text,

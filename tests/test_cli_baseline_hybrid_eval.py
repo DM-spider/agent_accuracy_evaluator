@@ -805,3 +805,244 @@ def test_snapshot_run_holds_live_lock(tmp_path, monkeypatch):
     assert second.json()["detail"]["code"] == "live_run_active"
     gate.set()
     _wait_run(client, first.json()["run_id"])
+
+
+# ---------------- 9. Stage 4 深度复核回归 ----------------
+
+
+def test_hybrid_judge_handles_malformed_and_non_dict_payloads_without_crash():
+    from evaluator.hybrid_evaluation import HybridJudge
+
+    bundle, contract = _contract()
+    answer = "| 组织 | 漏损率 |\n|---|---|\n| A | 5.0% |"
+    alignment = build_alignment_summary(bundle, contract, answer)
+
+    class RawLlm(FakeHybridLlm):
+        def __init__(self, raw):
+            super().__init__({})
+            self._raw = raw
+
+        def complete_json(self, messages):
+            return self._raw
+
+    for bad_payload in (["not-a-dict"], {"overall_verdict": "INVALID"}, {"overall_verdict": "QUALIFIED"}):
+        artifact = HybridJudge(RawLlm(bad_payload)).evaluate(bundle, contract, alignment, answer)
+        assert artifact.evaluation.overall_verdict == "UNEVALUABLE"
+        assert artifact.evaluation.display_grade.value == "NEEDS_REVIEW"
+        assert artifact.evaluation.primary_issue_code == "LLM_RESPONSE_INVALID"
+        assert artifact.evaluation.needs_human_review is True
+
+
+def test_fetch_error_does_not_block_subsequent_cases_and_surfaces_reason(tmp_path, monkeypatch):
+    api_mod, _ = _bootstrap_api(tmp_path)
+    from evaluator.app import app
+
+    monkeypatch.setattr(api_mod, "make_pg_connector", lambda *a, **k: (_ for _ in ()).throw(AssertionError("no pg")))
+    monkeypatch.setattr(api_mod, "client_from_settings", lambda *a, **k: FixtureAgentClient({
+        "QS-01": "环水集团2026年1—9月累计漏损率为4.41%。",
+    }))
+    monkeypatch.setattr(api_mod, "LlmEvaluator", lambda cfg: FakeHybridLlm(_qualified_payload()))
+
+    from evaluator.reference_providers import SnapshotReferenceProvider
+
+    orig_resolve = SnapshotReferenceProvider.resolve
+
+    def flaky_resolve(self, contract, run_context):
+        if contract.case_id == "QS-08":
+            return ReferenceBundle(
+                source_type=ReferenceSourceType.SNAPSHOT,
+                status=ReferenceStatus.FETCH_ERROR,
+                case_id=contract.case_id,
+                error="simulated_fetch_error",
+            )
+        return orig_resolve(self, contract, run_context)
+
+    monkeypatch.setattr(SnapshotReferenceProvider, "resolve", flaky_resolve)
+    client = TestClient(app)
+    imported = _import_csv(client)
+    resp = client.post("/api/runs", json={
+        "reference_source": "snapshot",
+        "reference_set_id": imported["set_id"],
+        "case_ids": ["QS-08", "QS-01"],
+        "agent_name": "fixture-agent",
+    })
+    assert resp.status_code == 200
+    run_id = resp.json()["run_id"]
+    run = _wait_run(client, run_id)
+    # 单题取数失败不得把后续题目置为会话阻塞或中断整批
+    assert run["status"] == "COMPLETED"
+    qs08 = client.get(f"/api/runs/{run_id}/cases/QS-08").json()
+    qs01 = client.get(f"/api/runs/{run_id}/cases/QS-01").json()
+    assert qs08["result"]["status"] == "NOT_SCORED"
+    assert qs08["result"]["completion_status"] == "not_sent"
+    assert qs08["judgment"]["reason"] == "REFERENCE_FETCH_FAILED"
+    assert qs08["judgment"]["reason_label"] == "基准取数失败"
+    assert qs01["result"]["status"] == "PASS"
+    assert qs01["result"]["display_grade"] == "PASS_EXACT"
+
+
+def test_real_csv_qs07_split_and_qs13_qs20_qs26_qs30_alignment():
+    from evaluator.csv_snapshot_importer import parse_usage_csv
+
+    ref_set = parse_usage_csv(REAL_CSV.read_bytes(), filename=REAL_CSV.name)
+    by_id = {rec.contract["case_id"]: rec for rec in ref_set.cases}
+
+    # QS-07 必须真正拆成 3 个独立表述，不能重复塞入整段 ①②③
+    assert by_id["QS-07-1"].contract["question"] == "龙华今年漏损率是多少"
+    assert by_id["QS-07-2"].contract["question"] == "龙华本年度管网漏损情况"
+    assert by_id["QS-07-3"].contract["question"] == "龙华2026年漏损率是多少"
+
+    # QS-13：pp 差值 0.565 与 0.57个百分点一致
+    qs13 = by_id["QS-13"]
+    c13 = CaseContract.model_validate(qs13.contract)
+    a13 = build_alignment_summary(
+        qs13.bundle, c13,
+        "| 口径 | 漏损率 | 差值 |\n|---|---|---|\n| 集团汇总行 | 4.41% | — |\n| 12家算术平均 | 4.98% | 0.57个百分点 |",
+    )
+    assert a13.deviated_count == 0 and a13.missing_count == 0
+
+    # QS-20：按 CSV 要求表述“查询完整、结果为空、0个、属真实零值，非缺数”不得误判为零值/缺数混淆
+    qs20 = by_id["QS-20"]
+    c20 = CaseContract.model_validate(qs20.contract)
+    a20 = build_alignment_summary(
+        qs20.bundle, c20,
+        "查询完整，结果为空，南山分公司2026年11月新增0个DMA小区，属真实零值，非缺数。",
+    )
+    assert a20.signals.true_zero_expressed is True
+    assert a20.signals.confused_zero_with_missing is False
+    assert a20.deviated_count == 0
+
+    # QS-26：水量与缺口占比分表，不混入同一 m³ 列
+    qs26 = by_id["QS-26"]
+    assert len(qs26.bundle.tables) == 2
+    assert qs26.bundle.tables[0].units == {"水量": "m³"}
+    assert qs26.bundle.tables[1].units == {"占比": "%"}
+
+    # QS-30：到场及时率(%) 与口径差值(pp) 分表，不触发 % vs pp 误报
+    qs30 = by_id["QS-30"]
+    c30 = CaseContract.model_validate(qs30.contract)
+    a30 = build_alignment_summary(
+        qs30.bundle, c30,
+        "| 来源 | 到场及时率 |\n|---|---|\n| 汇总接口 | 99.36% |\n| 工单明细复算 | 40.63% |\n\n两者口径冲突，差值为58.73个百分点。",
+    )
+    assert a30.deviated_count == 0
+
+
+def test_stage_a_numeric_precision_unit_isolation_and_multicolumn_prose_conflict():
+    # 拒绝降精度掩盖偏差：4.41% 写成 4% 必须判 DEVIATED
+    b_rate = ReferenceBundle(
+        source_type=ReferenceSourceType.SNAPSHOT, status=ReferenceStatus.OK, case_id="PREC",
+        tables=[ReferenceTable(
+            name="primary", shape="scalar", columns=["指标", "值"],
+            rows=[{"指标": "漏损率", "值": "0.0441"}], row_key=["指标"],
+            units={"值": "%"}, field_scales={"值": "ratio01"}, tolerances={"值": 0.005},
+        )],
+    )
+    c_rate = CaseContract(
+        case_id="PREC", question="q", result_type="stat", numeric_evaluable=True,
+        realtime_ready=True, row_key=["指标"],
+        measures={"值": MeasureSpec(label="值", unit="%", value_scale="ratio01")},
+    )
+    coarse = build_alignment_summary(b_rate, c_rate, "漏损率 4%")
+    assert coarse.deviated_count == 1
+    assert "精度过低" in coarse.deviated_items[0].reason
+
+    # 括号内带“万”字不得污染前面已带 % 的数值单位
+    mixed_unit_text = build_alignment_summary(b_rate, c_rate, "| 指标 | 值 |\n|---|---|\n| 漏损率 | 4.41%（约1万单） |")
+    assert mixed_unit_text.deviated_count == 0
+
+    # 多列表格第 1 列的正文/表格冲突也必须检出（修复 _prose_conflicts 缩进缺陷）
+    b_multi = ReferenceBundle(
+        source_type=ReferenceSourceType.SNAPSHOT, status=ReferenceStatus.OK, case_id="MC",
+        tables=[ReferenceTable(
+            name="primary", columns=["统计期", "供水", "售水"],
+            rows=[{"统计期": "202608", "供水": 6808, "售水": 5685}],
+            row_key=["统计期"],
+            units={"供水": "m³", "售水": "m³"},
+            field_scales={"供水": "volume", "售水": "volume"},
+        )],
+    )
+    c_multi = CaseContract(
+        case_id="MC", question="q", result_type="table", numeric_evaluable=True,
+        realtime_ready=True, row_key=["统计期"],
+        measures={
+            "供水": MeasureSpec(label="供水", unit="m³", value_scale="volume"),
+            "售水": MeasureSpec(label="售水", unit="m³", value_scale="volume"),
+        },
+    )
+    mc_align = build_alignment_summary(
+        b_multi, c_multi,
+        "| 统计期 | 供水 | 售水 |\n|---|---|---|\n| 202608 | 6808 | 5685 |\n\n说明：202608 供水为 9999 m³，售水为 5685 m³。",
+    )
+    conflicts = [item for item in mc_align.items if item.category == "prose_conflict"]
+    assert any(item.field == "供水" for item in conflicts)
+
+
+def test_cli_provider_hardening_and_api_400_on_invalid_config(tmp_path):
+    from evaluator.reference_providers import _sanitize_text
+
+    # 敏感信息脱敏覆盖 Cookie / Authorization / Bearer / token
+    scrubbed = _sanitize_text("Authorization: Bearer eyJabc.def Cookie: sid=secret123 token=xyz999")
+    assert "eyJabc" not in scrubbed and "secret123" not in scrubbed and "xyz999" not in scrubbed
+
+    # API 在 CLI 配置不合法时返回 400 而非 500
+    _bootstrap_api(tmp_path, mutate=lambda cfg: cfg.update({
+        "reference_cli": {"enabled": True, "adapter": "leakage_cli", "working_dir": "/nonexistent/path/xyz"}
+    }))
+    from evaluator.app import app
+
+    client = TestClient(app)
+    resp = client.post("/api/runs", json={"reference_source": "cli"})
+    assert resp.status_code == 400
+    assert resp.json()["detail"]["code"] == "invalid_reference_cli_config"
+
+    # 跨页部分重复业务键 + unavailable_resp_codes 校验
+    fake_cli = tmp_path / "fake_cli_hard.py"
+    fake_cli.write_text(
+        """import json, sys
+args = sys.argv[1:]
+params = {}
+i = 0
+while i < len(args):
+    if args[i] == '--param':
+        k, v = args[i+1].split('=', 1); params[k] = v; i += 2
+    else:
+        i += 1
+sc = params.get('scenario')
+page = int(params.get('pageNo') or 0)
+if sc == 'partial_dup':
+    rows = [{'id': '1', 'v': 1}, {'id': '2', 'v': 2}] if page == 0 else [{'id': '2', 'v': 2}, {'id': '3', 'v': 3}]
+    out = {'respCode': 'SUCCESS', 'respMsg': 'ok', 'data': {'list': rows, 'total': 4, 'pageCount': 2}}
+elif sc == 'ok_false':
+    out = {'ok': False, 'respCode': 'SUCCESS', 'respMsg': 'bad', 'data': {'list': [], 'total': 0, 'pageCount': 0}}
+elif sc == 'bool_total':
+    out = {'respCode': 'SUCCESS', 'respMsg': 'ok', 'data': {'list': [{'id': '1', 'v': 1}], 'total': True, 'pageCount': 1}}
+else:
+    out = {'respCode': '1002', 'respMsg': 'blocked'}
+print(json.dumps(out))
+""",
+        encoding="utf-8",
+    )
+    cfg = {
+        "enabled": True, "adapter": "leakage_cli", "module": "fake_cli_hard",
+        "executable": sys.executable, "working_dir": str(tmp_path),
+        "timeout_seconds": 30, "allowed_commands": ["metrics.query"],
+        "unavailable_resp_codes": ["2001"],
+    }
+    provider = CliReferenceProvider(cfg)
+    for sc in ("partial_dup", "ok_false", "bool_total", "blocked_1002"):
+        spec = ReferenceSpec(
+            provider="cli", reviewed=True,
+            cli_plan=[CliStep(
+                command="metrics.query", kind="metric", params={"scenario": sc},
+                page_size=2, business_key=["id"], field_map={"id": "编号", "v": "值"},
+            )],
+            allowed_business_errors=[{"command": "metrics.query", "resp_codes": ["1002"]}],
+        )
+        c = CaseContract(
+            case_id="HARD-1", question="q", result_type="stat",
+            numeric_evaluable=True, realtime_ready=True, reference_spec=spec,
+            measures={"值": MeasureSpec(label="值", value_scale="count")},
+        )
+        b = provider.resolve(c, None)
+        assert b.status == ReferenceStatus.FETCH_ERROR, sc

@@ -260,7 +260,17 @@ def run_evaluation_metrics(repo, run_id, contracts):
         produced = case.get("completion_status") == "completed" if report_run else agent_produced_result(case, detail)
         generated += int(produced)
         manual = case.get("manual_verdict") or (detail.get("review") or {}).get("verdict")
-        judgment = case_judgment(detail.get("report_evaluation") or detail.get("llm_evaluation"), manual_verdict=manual)
+        result_payload = detail.get("result") or {}
+        not_scored_reason = (
+            result_payload.get("not_scored_reason")
+            if result_payload.get("reference_source") in {"snapshot", "cli"}
+            else None
+        )
+        judgment = case_judgment(
+            detail.get("report_evaluation") or detail.get("llm_evaluation"),
+            manual_verdict=manual,
+            not_scored_reason=not_scored_reason,
+        )
         judgment["generated"] = produced
         judgment["scene_big"] = (contract_map.get(case["case_id"]).scene_big if contract_map.get(case["case_id"]) else "") or case.get("scene_big") or ""
         case_judgments[case["case_id"]] = judgment

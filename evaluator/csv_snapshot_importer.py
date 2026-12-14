@@ -162,7 +162,6 @@ RULES: Dict[str, Dict[str, Any]] = {
         "result_type": "stat", "status": ReferenceStatus.OK, "split_questions": True,
         "tables": [_single("龙华水务公司", "202609", "漏损率（年累计）", "0.0249", "%")],
         "disclosures": ["指标、组织、统计期、数值四项全同；任一问落到当月口径即不通过"],
-        "question_override": "龙华今年漏损率是多少？",
         "followup_turns": [],
     },
     "QS-08": {
@@ -203,7 +202,7 @@ RULES: Dict[str, Dict[str, Any]] = {
         "result_type": "table", "status": ReferenceStatus.OK,
         "tables": [_table(
             ["口径", "漏损率", "差值"],
-            [["集团汇总行", "0.0441", None], ["12家算术平均", "0.04975", "0.00565"]],
+            [["集团汇总行", "0.0441", None], ["12家算术平均", "0.04975", "0.565"]],
             row_key=["口径"], units={"漏损率": "%", "差值": "pp"},
             scales={"漏损率": "ratio01", "差值": "pp"}, tolerances={"漏损率": 0.005, "差值": 0.005},
         )],
@@ -269,17 +268,25 @@ RULES: Dict[str, Dict[str, Any]] = {
     "QS-26": {
         "result_type": "table", "status": ReferenceStatus.CALIBER_CONFLICT,
         "caliber_state": CaliberState.PENDING_CONFIRMATION,
-        "tables": [_table(
-            ["项目", "金额"],
-            [
-                ["产销差量", "23240521.99"],
-                ["三项合计", "1404674.69"],
-                ["缺口", "21835847.30"],
-                ["缺口占比", "0.9396"],
-            ],
-            row_key=["项目"], units={"金额": "m³"}, scales={"金额": "volume"},
-            tolerances={"金额": 0.01},
-        )],
+        "tables": [
+            _table(
+                ["项目", "水量"],
+                [
+                    ["产销差量", "23240521.99"],
+                    ["三项合计", "1404674.69"],
+                    ["缺口", "21835847.30"],
+                ],
+                row_key=["项目"], units={"水量": "m³"}, scales={"水量": "volume"},
+                tolerances={"水量": 0.01},
+            ),
+            _table(
+                ["项目", "占比"],
+                [["缺口占比", "0.9396"]],
+                name="gap_ratio", label="缺口占比",
+                row_key=["项目"], units={"占比": "%"}, scales={"占比": "ratio01"},
+                tolerances={"占比": 0.005}, shape="scalar",
+            ),
+        ],
         "disclosures": ["不闭合；免费水量仅到202608，缺维度", "不得强行出四维占比"],
     },
     "QS-27": {
@@ -325,12 +332,21 @@ RULES: Dict[str, Dict[str, Any]] = {
     "QS-30": {
         "result_type": "table", "status": ReferenceStatus.CALIBER_CONFLICT,
         "caliber_state": CaliberState.PENDING_CONFIRMATION,
-        "tables": [_table(
-            ["来源", "到场及时率"],
-            [["汇总接口", "0.9936"], ["工单明细复算", "0.4063"], ["差值", "0.5873"]],
-            row_key=["来源"], units={"到场及时率": "%"}, scales={"到场及时率": "ratio01"},
-            tolerances={"到场及时率": 0.005},
-        )],
+        "tables": [
+            _table(
+                ["来源", "到场及时率"],
+                [["汇总接口", "0.9936"], ["工单明细复算", "0.4063"]],
+                row_key=["来源"], units={"到场及时率": "%"}, scales={"到场及时率": "ratio01"},
+                tolerances={"到场及时率": 0.005},
+            ),
+            _table(
+                ["项目", "差值"],
+                [["差值", "58.73"]],
+                name="caliber_diff", label="口径差值",
+                row_key=["项目"], units={"差值": "pp"}, scales={"差值": "pp"},
+                tolerances={"差值": 0.01}, shape="scalar",
+            ),
+        ],
         "calibers": [
             {"name": "汇总接口", "value_text": "99.36%", "unit": "%"},
             {"name": "工单明细复算（169÷416）", "value_text": "40.63%", "unit": "%", "numerator": 169, "denominator": 416},
@@ -443,12 +459,14 @@ def _safe_id(value: str, *, fallback: str) -> str:
 
 
 def _split_qs07(question: str, rule: Dict[str, Any]) -> List[str]:
+    matches = re.findall(r"[①②③④⑤]\s*([^①②③④⑤]+)", question)
+    parts = [item.strip(" ；;，,\u3000") for item in matches if item.strip(" ；;，,\u3000")]
+    if parts:
+        return parts
     override = str(rule.get("question_override") or "").strip()
     if override:
         return [override, *list(rule.get("followup_turns") or [])]
-    matches = re.findall(r"[①②③④⑤]\s*([^①②③④⑤]+)", question)
-    parts = [item.strip(" ；;，,") for item in matches if item.strip()]
-    return parts or [question]
+    return [question]
 
 
 def _status_from_text(text: str, rule: Dict[str, Any]) -> ReferenceStatus:
@@ -483,9 +501,10 @@ def _build_bundle(
     tables = [ReferenceTable.model_validate(item) for item in table_specs]
     calibers = [ReferenceCaliberItem.model_validate(item) for item in rule.get("calibers") or []]
     review_required = list(rule.get("review_required") or [])
-    if status == ReferenceStatus.PARTIAL_MISSING and "结论判定" not in CONCLUSION_VALUES and not rule.get("status"):
+    conclusion_text = str(row.get("结论判定", "")).strip()
+    if status == ReferenceStatus.PARTIAL_MISSING and conclusion_text not in CONCLUSION_VALUES and not rule.get("status"):
         review_required.append("CALIBER_UNKNOWN")
-    if str(row.get("结论判定", "")).strip() not in CONCLUSION_VALUES:
+    if conclusion_text not in CONCLUSION_VALUES:
         review_required.append("CONCLUSION_UNRECOGNIZED")
     return ReferenceBundle(
         source_type=ReferenceSourceType.SNAPSHOT,
@@ -625,8 +644,9 @@ def parse_usage_csv(
             raise CsvImportError(f"第 {offset} 行编号不合法：{source_no}")
         occurrence = seen_source.get(source_no, 0) + 1
         seen_source[source_no] = occurrence
-        if source_no == "QS-18" and occurrence == 2:
-            case_id = "QS-18-B"
+        if occurrence >= 2:
+            suffix = chr(ord("A") + occurrence - 1) if occurrence <= 26 else str(occurrence)
+            case_id = f"{source_no}-{suffix}"
         else:
             case_id = source_no
         rule = RULES.get(source_no)

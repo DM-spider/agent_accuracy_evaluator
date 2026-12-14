@@ -99,9 +99,38 @@ const issueTypeLabels = {
   MISSING_FIELD: "漏指标", MISSING_ROW: "漏行", WRONG_VALUE: "错值", UNIT_MISMATCH: "单位不一致",
   CALIBER_MISMATCH: "口径不一致", CONTRADICTORY_TEXT: "回答自相矛盾", INSUFFICIENT_EVIDENCE: "证据不足",
   LLM_CALL_FAILED: "评估调用失败", LLM_RESPONSE_INVALID: "评估返回非法", LLM_INPUT_TOO_LARGE: "证据超出上限",
+  LLM_OUTPUT_TRUNCATED: "评估输出截断", REFERENCE_FETCH_FAILED: "基准取数失败", AGENT_FAIL: "智能体回答未完成",
+  NOT_SENT_SESSION_BLOCKED: "会话阻塞未发送", CONFLICT_UNDECLARED: "口径冲突未并列",
+  FABRICATED_DATA: "编造或冒充数据", MISSING_DISCLOSURE: "缺少必要披露",
+  ZERO_VS_MISSING_CONFUSED: "真实零值与缺数混淆", CLOSURE_NOT_VERIFIED: "分组加和不闭合",
+  EVIDENCE_AMBIGUOUS: "关键证据歧义", MINOR_OMISSION: "次要漏项",
   REPORT_REQUIREMENTS_FAILED: "报告要求未满足", REPORT_EVIDENCE_INSUFFICIENT: "报告证据不足",
   REPORT_SOURCE_UNAVAILABLE: "前置专项结果不可用", REPORT_REQUEST_FAILED: "报告请求未完成",
   NO_LLM_EVALUATION: "尚无评估"
+};
+const necessityLabels = {
+  ACCEPTABLE_SUPPLEMENT: "合理补充",
+  EQUIVALENT_REPRESENTATION: "等价表述",
+  MINOR_OMISSION: "次要漏项",
+  CRITICAL_OMISSION: "关键漏项",
+  CALIBER_OR_VALUE_ERROR: "数值/口径错误",
+  CONFLICT_UNDECLARED: "口径冲突未并列",
+  FABRICATED_DATA: "编造/冒充数据",
+  EVIDENCE_AMBIGUOUS: "证据歧义",
+};
+const impactLabels = { NONE: "不影响", WARNING: "提示/部分", ERROR: "判定失败" };
+const caliberStateLabels = {
+  confirmed: "口径已确认",
+  pending_confirmation: "口径待确认",
+  source_blocked: "源端阻塞",
+};
+const alignmentStatusLabels = {
+  HIT: "命中",
+  DEVIATED: "偏差",
+  MISSING_IN_AGENT: "缺失",
+  EXTRA_IN_AGENT: "多出项",
+  AMBIGUOUS: "待确认",
+  INFO: "提示",
 };
 
 function stamp(status) {
@@ -131,10 +160,11 @@ function consistencyLabel(status) {
 
 function verdictNote(c) {
   if (c.reason_label) return c.summary || c.reason_label;
+  const refLabel = c.reference_source && c.reference_source !== "sql" ? "接口基准" : "SQL 基准";
   if (c.final_verdict === "UNEVALUABLE" || c.auto_verdict === "UNEVALUABLE") return "无法自动比对";
   if (c.final_verdict === "PARTIAL" || c.auto_verdict === "PARTIAL") return "部分正确";
-  if (c.final_verdict === "QUALIFIED" || c.auto_verdict === "QUALIFIED") return "与 SQL 基准一致";
-  return "与 SQL 不一致";
+  if (c.final_verdict === "QUALIFIED" || c.auto_verdict === "QUALIFIED") return `与${refLabel}一致`;
+  return `与${refLabel}不一致`;
 }
 
 function dualVerdictNote(c) {
@@ -288,6 +318,13 @@ function comparisonNumber(value) {
 
 function comparisonValue(value) {
   if (value === null || value === undefined || value === "") return "—";
+  if (typeof value === "object") {
+    if (Array.isArray(value)) return value.map(item => comparisonValue(item)).join(" / ");
+    if ("column" in value && "sample" in value) {
+      return value.sample ? `${value.column}（示例：${value.sample}）` : String(value.column);
+    }
+    try { return JSON.stringify(value); } catch { return String(value); }
+  }
   const number = comparisonNumber(value);
   return number === null ? String(value) : number.toLocaleString("zh-CN", {maximumFractionDigits: 12});
 }
@@ -323,10 +360,10 @@ function renderReferenceBundleHtml(detail) {
     return `<h4>${escapeHtml(refTable.label || refTable.name || "基准表")}</h4><div class="llm-table-scroll"><table>${head}${body}</table></div>`;
   }).join("");
   const alignedRows = (alignment.items || []).filter(item => item.status !== "HIT").map(item =>
-    `<tr><td>${escapeHtml(item.status)}</td><td>${escapeHtml(item.table || "")}</td><td>${escapeHtml(item.key || "")}</td><td>${escapeHtml(item.field || "")}</td><td>${escapeHtml(comparisonValue(item.reference_value))}</td><td>${escapeHtml(comparisonValue(item.agent_value))}</td><td>${escapeHtml((item.answer_span || item.reason || "").slice(0, 200))}</td></tr>`
+    `<tr><td>${escapeHtml(alignmentStatusLabels[item.status] || item.status)}</td><td>${escapeHtml(item.table || "")}</td><td>${escapeHtml(item.key || "")}</td><td>${escapeHtml(item.field || "")}</td><td>${escapeHtml(comparisonValue(item.reference_value))}</td><td>${escapeHtml(comparisonValue(item.agent_value))}</td><td>${escapeHtml((item.answer_span || item.reason || "").slice(0, 200))}</td></tr>`
   ).join("");
   return `${notes.join("")}
-    <p class="kicker">来源 ${escapeHtml(bundle.source_type || "")} · 参考集 ${escapeHtml(bundle.reference_set_id || "未记录")} · 状态 ${escapeHtml(referenceStatusLabel(bundle.status))} · 口径 ${escapeHtml(bundle.caliber_state || "")} · 耗时 ${escapeHtml(duration(bundle.latency_ms))}</p>
+    <p class="kicker">来源 ${escapeHtml(bundle.source_type || "")} · 参考集 ${escapeHtml(bundle.reference_set_id || "未记录")} · 状态 ${escapeHtml(referenceStatusLabel(bundle.status))} · 口径 ${escapeHtml(caliberStateLabels[bundle.caliber_state] || bundle.caliber_state || "")} · 耗时 ${escapeHtml(duration(bundle.latency_ms))}</p>
     ${tables}
     <h4>阶段 A 确定性差异</h4>
     ${alignedRows ? `<div class="llm-table-scroll"><table><thead><tr><th>状态</th><th>表</th><th>行键</th><th>字段</th><th>基准值</th><th>智能体值</th><th>证据</th></tr></thead><tbody>${alignedRows}</tbody></table></div>` : '<p class="kicker">阶段 A 未发现确定性差异。</p>'}`;
@@ -338,14 +375,14 @@ function renderHybridJudgments(detail) {
   if (!data.schema_version) return "";
   const grade = data.display_grade || "—";
   const rows = (data.table_diff_judgments || []).map(item =>
-    `<tr><td>${escapeHtml(item.item_id || "")}</td><td>${escapeHtml(item.item_label || item.category || "")}</td><td>${escapeHtml(item.necessity || "")}</td><td>${escapeHtml(item.impact || "")}</td><td>${escapeHtml(item.reason || "")}</td></tr>`
+    `<tr><td>${escapeHtml(item.item_id || "")}</td><td>${escapeHtml(item.item_label || item.category || "")}</td><td><span class="necessity-tag necessity-${escapeHtml(item.necessity || "")}">${escapeHtml(necessityLabels[item.necessity] || item.necessity || "")}</span></td><td>${escapeHtml(impactLabels[item.impact] || item.impact || "")}</td><td>${escapeHtml(item.reason || "")}</td></tr>`
   ).join("");
   return `<section class="llm-overall">
     <div class="llm-verdict-line"><span class="result-tag ${escapeHtml(data.overall_verdict || "")}">${escapeHtml(verdictLabel(data.overall_verdict))}</span><strong>${escapeHtml(displayGradeLabel(grade))}</strong></div>
     <p class="llm-summary">${escapeHtml(data.plain_explanation || data.summary || "")}</p>
-    <p class="llm-meta">模型原判 ${escapeHtml(data.original_verdict || data.overall_verdict || "—")} · 程序改判 ${escapeHtml(data.override_reason || "无")} · 规则 ${escapeHtml((data.rule_ids || []).join("、") || "—")}</p>
+    <p class="llm-meta">模型原判 ${escapeHtml(verdictLabel(data.original_verdict || data.overall_verdict))} · 程序改判 ${escapeHtml(data.override_reason || "无")} · 规则 ${escapeHtml((data.rule_ids || []).join("、") || "—")}</p>
   </section>
-  ${rows ? `<h4>差异必要性判断</h4><div class="llm-table-scroll"><table><thead><tr><th>条目 ID</th><th>差异项</th><th>必要性</th><th>影响</th><th>理由</th></tr></thead><tbody>${rows}</tbody></table></div>` : ""}`;
+  ${rows ? `<section class="hybrid-judgments"><h4>差异必要性判断</h4><div class="llm-table-scroll"><table><thead><tr><th>条目 ID</th><th>差异项</th><th>必要性</th><th>影响</th><th>理由</th></tr></thead><tbody>${rows}</tbody></table></div></section>` : ""}`;
 }
 
 function renderLlmDiff(evaluation, judgment) {
@@ -404,7 +441,7 @@ function bindLlmDiff(panel) {
   const cells = [...panel.querySelectorAll("[data-diff-dimension]")];
   const diffNote = panel.querySelector("[data-diff-note]");
   const dimNote = panel.querySelector("[data-dim-note]");
-  const tableWrap = panel.querySelector(".llm-table-scroll");
+  const tableWrap = panel.querySelector(".llm-detail-section .llm-table-scroll");
   const countLabel = panel.querySelector("[data-diff-count]");
   if (!diffNote) return;
   if (tableWrap && rows.length === 0) tableWrap.hidden = true;
@@ -609,7 +646,7 @@ function bindDualDiff(panel) {
   const rows = [...panel.querySelectorAll(".dual-differences tbody tr")];
   const cells = [...panel.querySelectorAll("[data-dual-dim]")];
   const dimNote = panel.querySelector("[data-dual-dim-note]");
-  const tableWrap = panel.querySelector(".llm-table-scroll");
+  const tableWrap = panel.querySelector(".llm-detail-section .llm-table-scroll");
   const countLabel = panel.querySelector("[data-dual-diff-count]");
   const empty = panel.querySelector("[data-dual-diff-empty]");
   if (!cells.length) return;
@@ -2069,7 +2106,7 @@ async function renderRun() {
       const statusLabels = [["QUALIFIED", "合格"], ["PARTIAL", "部分作答"], ["UNQUALIFIED", "不合格"], ["UNEVALUABLE", "无法评估"]];
       let statusHtml = statusLabels.map(([key, label]) => `<span class="status-count ${escapeHtml(key)}">${escapeHtml(label)} <strong>${statuses[key] || 0}</strong></span>`).join("");
       if (isReference) {
-        const grades = s.display_grade_distribution || {};
+        const grades = (e.reference && e.reference.display_grade_distribution) || s.display_grade_distribution || {};
         const gradeLabels = {
           PASS_EXACT: "精确通过", PASS_WITH_SUPPLEMENT: "补充通过", PARTIAL_ACCEPTABLE: "可接受部分",
           FAIL_VALUE_OR_CALIBER: "数值/口径失败", FAIL_CONFLICT_OR_MISSING: "冲突/缺失失败",
@@ -2077,7 +2114,7 @@ async function renderRun() {
         };
         statusHtml += Object.entries(grades).map(([key, count]) =>
           `<span class="status-count grade-${escapeHtml(key)}">${escapeHtml(gradeLabels[key] || key)} <strong>${count}</strong></span>`).join("");
-        const refStatuses = s.reference_status_counts || {};
+        const refStatuses = (e.reference && e.reference.status_counts) || s.reference_status_counts || {};
         statusHtml += Object.entries(refStatuses).map(([key, count]) =>
           `<span class="status-count ref-${escapeHtml(key)}">基准·${escapeHtml(referenceStatusLabel(key))} <strong>${count}</strong></span>`).join("");
       }

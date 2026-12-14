@@ -28,7 +28,7 @@ def _reference_run(summary: dict) -> bool:
 
 
 def _hybrid_evaluation(detail: dict) -> dict:
-    payload = detail.get("hybrid_evaluation") or {}
+    payload = detail.get("hybrid_evaluation") or detail.get("llm_evaluation") or {}
     return payload.get("evaluation") if isinstance(payload.get("evaluation"), dict) else payload
 
 
@@ -165,6 +165,23 @@ def export_xlsx(repo: Repository, run_id: str, dest: Path) -> Path:
         judgment = judgments.get(item.get("case_id")) or {}
         detail = repo.load_case_detail(run_id, item["case_id"]) or {}
         result = detail.get("result") or {}
+        alignment_info = item.get("alignment") or result.get("alignment") or {}
+        coverage = metrics.get("coverage")
+        if coverage is None:
+            coverage = (alignment_info.get("alignment_counts") or {}).get("coverage_rate")
+        if coverage is None:
+            coverage = (alignment_info.get("reconciliation") or {}).get("coverage")
+        wrong_count = metrics.get("wrong_count")
+        missing_count = metrics.get("missing_count")
+        unexpected_count = metrics.get("unexpected_count")
+        if reference_run:
+            counts = alignment_info.get("alignment_counts") or {}
+            if not wrong_count:
+                wrong_count = counts.get("deviated", wrong_count)
+            if not missing_count:
+                missing_count = counts.get("missing", missing_count)
+            if not unexpected_count:
+                unexpected_count = (counts.get("extra_rows") or 0) + (counts.get("extra_columns") or 0)
         case_row = [
                 item.get("case_id"),
                 item.get("status"),
@@ -174,10 +191,10 @@ def export_xlsx(repo: Repository, run_id: str, dest: Path) -> Path:
                 result.get("scene_big"),
                 item.get("primary_failure"),
                 metrics.get("accuracy") if item.get("status") not in {"REVIEW", "NOT_SCORED"} else None,
-                metrics.get("coverage"),
-                metrics.get("wrong_count"),
-                metrics.get("missing_count"),
-                metrics.get("unexpected_count"),
+                coverage,
+                wrong_count,
+                missing_count,
+                unexpected_count,
                 item.get("turn_index"),
                 item.get("completion_status"),
                 (item.get("agent_timings") or {}).get("first_answer_ms"),

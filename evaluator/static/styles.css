@@ -804,7 +804,7 @@ pre { white-space: pre-wrap; overflow-wrap: anywhere; }
 /* ===== 新建测评弹窗 · 模式切换与双智能体 ===== */
 .mode-switch {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 6px;
   margin: 10px 0 12px;
   padding: 4px;
@@ -1096,3 +1096,20 @@ pre { white-space: pre-wrap; overflow-wrap: anywhere; }
 .status-count.grade-FAIL_VALUE_OR_CALIBER,
 .status-count.grade-FAIL_CONFLICT_OR_MISSING,
 .status-count.grade-FAIL_HALLUCINATION { color: #b42318; }
+.necessity-tag {
+  display: inline-block;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 600;
+  background: #f2f4f7;
+  color: #344054;
+}
+.necessity-ACCEPTABLE_SUPPLEMENT,
+.necessity-EQUIVALENT_REPRESENTATION { background: #ecfdf3; color: #027a48; }
+.necessity-MINOR_OMISSION { background: #fffaeb; color: #b54708; }
+.necessity-CRITICAL_OMISSION,
+.necessity-CALIBER_OR_VALUE_ERROR,
+.necessity-CONFLICT_UNDECLARED,
+.necessity-FABRICATED_DATA { background: #fef3f2; color: #b42318; }
+.necessity-EVIDENCE_AMBIGUOUS { background: #f2f4f7; color: #475467; }

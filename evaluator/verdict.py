@@ -36,6 +36,17 @@ ISSUE_LABELS = {
     "LLM_CALL_FAILED": "评估调用失败",
     "LLM_RESPONSE_INVALID": "评估返回非法",
     "LLM_INPUT_TOO_LARGE": "证据超出上限",
+    "LLM_OUTPUT_TRUNCATED": "评估输出截断",
+    "REFERENCE_FETCH_FAILED": "基准取数失败",
+    "AGENT_FAIL": "智能体回答未完成",
+    "NOT_SENT_SESSION_BLOCKED": "会话阻塞未发送",
+    "CONFLICT_UNDECLARED": "口径冲突未并列",
+    "FABRICATED_DATA": "编造或冒充数据",
+    "MISSING_DISCLOSURE": "缺少必要披露",
+    "ZERO_VS_MISSING_CONFUSED": "真实零值与缺数混淆",
+    "CLOSURE_NOT_VERIFIED": "分组加和不闭合",
+    "EVIDENCE_AMBIGUOUS": "关键证据歧义",
+    "MINOR_OMISSION": "次要漏项",
 }
 NO_EVALUATION_CODE = "NO_LLM_EVALUATION"
 NO_EVALUATION_LABEL = "尚无 LLM 评估"
@@ -98,7 +109,12 @@ def normalize_manual_verdict(value: Any, *, run_mode: str = "sql_benchmark") -> 
     return aliases[text]
 
 
-def case_judgment(evaluation: Any, manual_verdict: Any = None) -> Dict[str, Any]:
+def case_judgment(
+    evaluation: Any,
+    manual_verdict: Any = None,
+    *,
+    not_scored_reason: Optional[str] = None,
+) -> Dict[str, Any]:
     """读取已保存的自动评估，人工平反优先。"""
     data = _evaluation_data(evaluation)
     manual = normalize_manual_verdict(manual_verdict)
@@ -124,8 +140,14 @@ def case_judgment(evaluation: Any, manual_verdict: Any = None) -> Dict[str, Any]
         has_evaluation = True
     final = manual if manual in OVERRIDE_VERDICTS else auto
     if not has_evaluation and final == auto:
-        reason = NO_EVALUATION_CODE
-        reason_label = NO_EVALUATION_LABEL
+        if not_scored_reason:
+            reason = str(not_scored_reason)
+            reason_label = ISSUE_LABELS.get(reason, reason)
+            issue = reason
+            codes = [reason]
+        else:
+            reason = NO_EVALUATION_CODE
+            reason_label = NO_EVALUATION_LABEL
     else:
         reason = issue
         reason_label = ISSUE_LABELS.get(str(issue or ""), "")

@@ -37,6 +37,10 @@ COMMAND_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}$")
 MODULE_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.]{0,127}$")
 SENSITIVE_KEY_RE = re.compile(r"(token|secret|password|passwd|cookie|authorization|api[_-]?key)", re.I)
 BEARER_RE = re.compile(r"(Bearer\s+)[A-Za-z0-9._~+/=-]+", re.I)
+SECRET_KV_RE = re.compile(
+    r'((?:cookie|authorization|token|secret|password|passwd|api[_-]?key)\s*[:=]\s*["\']?)([^"\'\s,;}\]]+)',
+    re.I,
+)
 
 METRIC_PAGING = {
     "page_key": "pageNo", "first_page": 0, "page_size": 100,
@@ -59,6 +63,7 @@ def _now() -> str:
 def _sanitize_text(text: Any) -> str:
     value = str(text or "")
     value = BEARER_RE.sub(r"\1***", value)
+    value = SECRET_KV_RE.sub(r"\1***", value)
     return value[:500]
 
 
@@ -247,6 +252,8 @@ class CliReferenceProvider:
     def _reviewed_business_error(
         self, spec: ReferenceSpec, step: CliStep, resp_code: str, resp_msg: str
     ) -> bool:
+        if self.unavailable_resp_codes and resp_code not in self.unavailable_resp_codes:
+            return False
         for rule in spec.allowed_business_errors or []:
             if str(rule.get("command") or "") != step.command:
                 continue
@@ -293,19 +300,19 @@ class CliReferenceProvider:
             payload = self._invoke(step.command, params, page)
             resp_code = str(payload.get("respCode") or "")
             resp_msg = _sanitize_text(payload.get("respMsg"))
-            if resp_code != "SUCCESS":
+            if payload.get("ok") is False or resp_code != "SUCCESS":
                 if self._reviewed_business_error(spec, step, resp_code, resp_msg):
-                    return "source_unavailable", None, f"审核确认的业务阻塞 {resp_code}: {resp_msg}"
-                return "fetch_error", None, f"未审核的响应码 {resp_code}: {resp_msg}"
+                    return "source_unavailable", {"resp_code": resp_code}, f"审核确认的业务阻塞 {resp_code}: {resp_msg}"
+                return "fetch_error", {"resp_code": resp_code}, f"未审核的响应码 {resp_code or 'UNKNOWN'}: {resp_msg}"
             data = self._payload_data(payload)
             chunk = data.get(rows_key)
             page_total = data.get(total_key)
             page_count = data.get(pages_key)
             if not isinstance(chunk, list):
                 return "fetch_error", None, f"响应缺少行数组 {rows_key}"
-            if not isinstance(page_total, int) or page_total < 0:
+            if isinstance(page_total, bool) or not isinstance(page_total, int) or page_total < 0:
                 return "fetch_error", None, f"响应缺少合法总数 {total_key}"
-            if not isinstance(page_count, int) or page_count < 0:
+            if isinstance(page_count, bool) or not isinstance(page_count, int) or page_count < 0:
                 return "fetch_error", None, f"响应缺少合法总页数 {pages_key}"
             if len(chunk) > page_size:
                 return "fetch_error", None, "单页行数超过计划页大小"
@@ -343,6 +350,8 @@ class CliReferenceProvider:
                 return "fetch_error", None, "检测到重复页"
             if len(set(chunk_keys)) != len(chunk_keys):
                 return "fetch_error", None, "单页内业务键重复"
+            if any(key in seen_keys for key in chunk_keys):
+                return "fetch_error", None, "跨页业务键重复"
             seen_keys.update(chunk_keys)
             rows.extend(chunk)
             pages_fetched += 1
@@ -434,7 +443,11 @@ class CliReferenceProvider:
             return bundle
         if "source_unavailable" in statuses:
             bundle_status = ReferenceStatus.SOURCE_UNAVAILABLE
-        elif statuses and all((command.get("total") == 0) for command in commands) and spec.allow_empty:
+        elif (
+            statuses
+            and all((command.get("total") == 0) for command in commands)
+            and (spec.allow_empty or all(step.allow_empty for step in spec.cli_plan))
+        ):
             bundle_status = ReferenceStatus.TRUE_ZERO
         else:
             bundle_status = ReferenceStatus.OK

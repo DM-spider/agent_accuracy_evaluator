@@ -415,8 +415,8 @@ class Orchestrator:
                 "display_grades": [r.display_grade for r in members],
                 "statuses": [r.status.value for r in members],
                 "consistent": (
-                    all(r.display_grade in {"PASS_EXACT", "PASS_WITH_SUPPLEMENT"} for r in members)
-                    and len({r.display_grade for r in members}) == 1
+                    len(members) >= 2
+                    and all(r.display_grade in {"PASS_EXACT", "PASS_WITH_SUPPLEMENT"} for r in members)
                 ),
             }
             for group, members in groups.items()
@@ -743,7 +743,19 @@ class Orchestrator:
                 logs["exceptions"].append(type(exc).__name__)
                 bundle = self._fetch_error_bundle(contract, source, f"{type(exc).__name__}: {exc}")
         if bundle.status == ReferenceStatus.FETCH_ERROR:
-            result = score_case(contract, not_scored_reason="REFERENCE_FETCH_FAILED")
+            result = CaseResult(
+                case_id=contract.case_id,
+                question=contract.question,
+                scene_big=contract.scene_big,
+                result_type=contract.result_type,
+                numeric_evaluable=contract.numeric_evaluable,
+                status=CaseStatus.NOT_SCORED,
+                not_scored_reason="REFERENCE_FETCH_FAILED",
+                primary_failure="REFERENCE_FETCH_FAILED",
+                error_types=["REFERENCE_FETCH_FAILED"],
+                completion_status="not_sent",
+                plain_explanation="参考基准取数失败，本题自动不可评，不归咎智能体答错。",
+            )
             result.turn_index = turn
             self._stamp_reference_result(result, bundle, source)
             result.alignment = {
@@ -769,7 +781,18 @@ class Orchestrator:
         ]
         if agent_answer.error or agent_answer.completion_status != "completed":
             logs["agent_error"] = agent_answer.error
-            result = score_case(contract, not_scored_reason="AGENT_FAIL")
+            result = CaseResult(
+                case_id=contract.case_id,
+                question=contract.question,
+                scene_big=contract.scene_big,
+                result_type=contract.result_type,
+                numeric_evaluable=contract.numeric_evaluable,
+                status=CaseStatus.NOT_SCORED,
+                not_scored_reason="AGENT_FAIL",
+                primary_failure="AGENT_FAIL",
+                error_types=["AGENT_FAIL"],
+                plain_explanation="智能体回答未完成，本题自动不可评，不归咎错答。",
+            )
             result.turn_index = turn
             self._stamp_reference_result(result, bundle, source)
             result.alignment = {

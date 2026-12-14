@@ -716,15 +716,31 @@ def case_html(case, index, contract, process, process_review):
             f' · 提示词 {h(artifacts.get("prompt_version") or "未记录")}'
             f' · 参考集摘要 {h((reference_bundle.get("reference_set_digest") or "未记录")[:16])}</p>'
         )
-        content = (
-            artifact_meta
-            + '<h3>回答 vs 数据接口基准</h3>'
-            + comparison_html(
+        if primary and (primary.get("rows") or primary.get("columns")):
+            compare_block = comparison_html(
                 contract,
                 (detail.get("agent_answer") or {}).get("text"),
                 reference_snapshot,
                 "标准答案（数据接口基准）",
             )
+        else:
+            left_answer = answer_html((detail.get("agent_answer") or {}).get("text"))
+            reason_note = (
+                reference_bundle.get("error")
+                or reference_bundle.get("unavailable_reason")
+                or reference_bundle.get("expected_summary")
+                or "本题无结构化基准表，按防编造或说明规则核验。"
+            )
+            compare_block = (
+                '<div class="compare-grid">'
+                f'<div class="col"><h4>智能体回答</h4><div class="pane-body">{left_answer}</div></div>'
+                f'<div class="col"><h4>标准答案（数据接口基准）</h4><div class="pane-body"><p class="note">{h(reason_note)}</p></div></div>'
+                '</div>'
+            )
+        content = (
+            artifact_meta
+            + '<h3>回答 vs 数据接口基准</h3>'
+            + compare_block
             + '<h3>阶段 B 必要性判断</h3>'
             + hybrid_summary_html(detail)
             + '<h3>基准证据</h3>'
@@ -1274,14 +1290,24 @@ def build_report(repo, run_id, contracts):
         status_counts = run_summary.get("reference_status_counts") or {}
         grade_dist = run_summary.get("display_grade_distribution") or {}
         anti = run_summary.get("anti_fabrication") or {}
+        status_text = "、".join(
+            f"{_reference_status_label(key)} {value}" for key, value in status_counts.items()
+        ) or "无"
+        anti_score = anti.get("score")
+        anti_text = (
+            f'已核验 {anti.get("checked", 0)}（通过 {anti.get("passed", 0)}、失败 {anti.get("failed", 0)}、待复核 {anti.get("review", 0)}'
+            + (f'，得分 {rate(anti_score)}' if anti_score is not None else "")
+            + "）"
+            if anti else "无"
+        )
         reference_meta = (
             f'<div class="notice">数据接口基准：{h(run_summary.get("reference_source"))} · '
             f'参考集 {h(run_summary.get("reference_set_name") or run_summary.get("reference_set_id") or "未记录")} · '
             f'摘要 {h(str(run_summary.get("reference_set_digest") or "未记录")[:16])} · '
             f'评判 {h(run_summary.get("judge_mode") or "v2")}。</div>'
-            f'<p class="note">基准状态：{h(json.dumps(status_counts, ensure_ascii=False))} · '
+            f'<p class="note">基准状态：{h(status_text)} · '
             f'展示结论：{h("、".join(f"{DISPLAY_GRADE_LABELS.get(key, key)} {value}" for key, value in grade_dist.items()) or "无")} · '
-            f'防编造：{h(json.dumps(anti, ensure_ascii=False))}</p>'
+            f'防编造：{h(anti_text)}</p>'
         )
     if counts["UNQUALIFIED"] or counts["PARTIAL"]:
         title = ("数据接口基准：部分回答尚未通过核验，需核对后再使用" if reference_run
