@@ -110,7 +110,12 @@ def bootstrap(settings: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     platform_cfg = settings.get("platform") or {}
     persist_login = bool(platform_cfg.get("persist_login"))
     trust_env = bool(platform_cfg.get("trust_env"))
-    ttl_seconds = int(float(platform_cfg.get("login_ttl_hours") or AUTH_TTL / 3600) * 3600)
+    raw_ttl_hours = platform_cfg.get("login_ttl_hours")
+    try:
+        ttl_hours = float(raw_ttl_hours) if raw_ttl_hours not in (None, "") else AUTH_TTL / 3600
+    except (TypeError, ValueError):
+        ttl_hours = AUTH_TTL / 3600
+    ttl_seconds = int(ttl_hours * 3600) if ttl_hours > 0 else AUTH_TTL
     credential_store = SavedCredentialStore(
         runtime_dir() / SAVED_CREDENTIALS_FILE if persist_login else None
     )

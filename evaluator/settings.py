@@ -45,9 +45,18 @@ def load_settings(path: Path | None = None) -> Dict[str, Any]:
         if candidate.exists():
             settings = _deep_merge(settings, tomllib.loads(candidate.read_text(encoding="utf-8")))
             break
-    options = {"enabled", "read_timeout_seconds", "headers_timeout_seconds", "total_timeout_seconds",
-               "max_stream_bytes",
-               "retries", "retry_backoff_seconds", "trust_env"}
+    options = {
+        "enabled",
+        "persist_login",
+        "login_ttl_hours",
+        "read_timeout_seconds",
+        "headers_timeout_seconds",
+        "total_timeout_seconds",
+        "max_stream_bytes",
+        "retries",
+        "retry_backoff_seconds",
+        "trust_env",
+    }
     settings["platform"] = {key: value for key, value in (settings.get("platform") or {}).items() if key in options}
     return settings
 

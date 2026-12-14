@@ -543,3 +543,111 @@ def test_dual_export_handles_control_chars_formulas_long_text_and_xss(tmp_path):
     assert "<script>bad()</script>" not in html
     assert "<img src=x onerror=alert('xssB')>" not in html
     assert "&lt;script&gt;1&lt;/script&gt;" in html
+
+
+def test_load_settings_preserves_persist_login_and_ttl_and_bootstraps_dual_persistence(tmp_path, monkeypatch):
+    from evaluator.paths import CONFIG_DIR
+    from evaluator.settings import load_settings
+    from evaluator.workbench_auth import AUTH_TTL, PERSISTENCE_FILE, SAVED_CREDENTIALS_FILE
+    import tomllib
+
+    # 1. settings.example.toml 中 [platform] 全部配置键都应被 load_settings() 完整保留
+    example_raw = tomllib.loads((CONFIG_DIR / "settings.example.toml").read_text(encoding="utf-8"))
+    example_platform_keys = set((example_raw.get("platform") or {}).keys())
+    runtime_a = tmp_path / "runtime_a"
+    toml_path = tmp_path / "settings.toml"
+    toml_path.write_text(
+        f"""
+[paths]
+runtime_dir = "{runtime_a.as_posix()}"
+
+[platform]
+enabled = true
+persist_login = true
+login_ttl_hours = 12
+headers_timeout_seconds = 45
+read_timeout_seconds = 900
+total_timeout_seconds = 1200
+max_stream_bytes = 32000000
+retries = 1
+retry_backoff_seconds = 3
+trust_env = true
+org_id = "should-be-stripped"
+curl = "should-be-stripped"
+""",
+        encoding="utf-8",
+    )
+    loaded = load_settings(toml_path)
+    platform = loaded["platform"]
+    assert example_platform_keys <= set(platform.keys())
+    assert platform["enabled"] is True
+    assert platform["persist_login"] is True
+    assert platform["login_ttl_hours"] == 12
+    assert platform["headers_timeout_seconds"] == 45
+    assert platform["read_timeout_seconds"] == 900
+    assert platform["total_timeout_seconds"] == 1200
+    assert platform["max_stream_bytes"] == 32_000_000
+    assert platform["retries"] == 1
+    assert platform["retry_backoff_seconds"] == 3
+    assert platform["trust_env"] is True
+    assert "org_id" not in platform and "curl" not in platform
+
+    # 2. 通过 load_settings() -> bootstrap() 验证双槽位持久化路径、TTL、落盘与重启恢复
+    monkeypatch.setattr(api, "_STATE", {})
+    st = api.bootstrap(loaded)
+    assert st["credential_store"].path == runtime_a / SAVED_CREDENTIALS_FILE
+    assert st["workbench_auths"]["primary"].sessions_path == runtime_a / PERSISTENCE_FILE
+    assert st["workbench_auths"]["secondary"].sessions_path == runtime_a / "workbench_login_b.json"
+    assert st["workbench_auths"]["primary"].ttl_seconds == 12 * 3600
+    assert st["workbench_auths"]["secondary"].ttl_seconds == 12 * 3600
+
+    client = TestClient(app, base_url="http://127.0.0.1:8765")
+    _attach_login("primary", account_label="Alice", mobile="13800000001", org_id="org-A")
+    _attach_login("secondary", account_label="Bob", mobile="13900000002", org_id="org-B")
+    _login(client, "primary", account="13800000001", password="secret-A")
+    _login(client, "secondary", account="13900000002", password="secret-B")
+
+    for fname in (SAVED_CREDENTIALS_FILE, PERSISTENCE_FILE, "workbench_login_b.json"):
+        fpath = runtime_a / fname
+        assert fpath.exists(), f"{fname} 未落盘"
+        assert (fpath.stat().st_mode & 0o777) == 0o600
+
+    # 模拟服务重启 + 新浏览器 Cookie 丢失：双槽均应自动恢复登录态，并保留本地已存密码状态
+    monkeypatch.setattr(api, "_STATE", {})
+    api.bootstrap(load_settings(toml_path))
+    fresh = TestClient(app, base_url="http://127.0.0.1:8765")
+    restored = fresh.get("/api/platform/status").json()
+    assert restored["slots"]["primary"]["connected"] is True
+    assert restored["slots"]["primary"]["account_name"] == "Alice"
+    assert restored["slots"]["primary"]["saved_account"]["account"] == "13800000001"
+    assert restored["slots"]["primary"]["saved_account"]["has_saved_password"] is True
+    assert restored["slots"]["secondary"]["connected"] is True
+    assert restored["slots"]["secondary"]["account_name"] == "Bob"
+    assert restored["slots"]["secondary"]["saved_account"]["account"] == "13900000002"
+    assert restored["slots"]["secondary"]["saved_account"]["has_saved_password"] is True
+
+    # 3. persist_login = false 与非法 login_ttl_hours 均按预期处理
+    runtime_b = tmp_path / "runtime_b"
+    toml_off = tmp_path / "settings_off.toml"
+    toml_off.write_text(
+        f"""
+[paths]
+runtime_dir = "{runtime_b.as_posix()}"
+
+[platform]
+enabled = true
+persist_login = false
+login_ttl_hours = -5
+""",
+        encoding="utf-8",
+    )
+    loaded_off = load_settings(toml_off)
+    assert loaded_off["platform"]["persist_login"] is False
+    monkeypatch.setattr(api, "_STATE", {})
+    st_off = api.bootstrap(loaded_off)
+    assert st_off["credential_store"].path is None
+    assert st_off["workbench_auths"]["primary"].sessions_path is None
+    assert st_off["workbench_auths"]["secondary"].sessions_path is None
+    assert st_off["workbench_auths"]["primary"].ttl_seconds == AUTH_TTL
+    assert st_off["workbench_auths"]["secondary"].ttl_seconds == AUTH_TTL
+
