@@ -37,6 +37,10 @@ def runs_dir() -> Path:
     return runtime_dir() / "runs"
 
 
+def reference_sets_dir() -> Path:
+    return runtime_dir() / "reference_sets"
+
+
 def db_path() -> Path:
     return runtime_dir() / "evaluation.db"
 
@@ -45,4 +49,5 @@ def ensure_runtime() -> Path:
     root = runtime_dir()
     root.mkdir(parents=True, exist_ok=True)
     runs_dir().mkdir(parents=True, exist_ok=True)
+    reference_sets_dir().mkdir(parents=True, exist_ok=True)
     return root

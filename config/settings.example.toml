@@ -61,6 +61,24 @@ max_input_chars = 500000
 min_confidence = 0.70
 prompt_version = "v1"
 
+[reference_cli]
+# 数据接口基准的只读取数通道。默认关闭；启用前必须审核每题的命令、参数与预期业务错误。
+enabled = false
+# 仅支持 leakage_agent_cli 协议，禁止任意命令模板。
+adapter = "leakage_cli"
+module = "leakage_agent_cli"
+# executable 与 working_dir 必须是受信的绝对路径；参数由题目计划固定，不接受前端拼接。
+executable = ""
+working_dir = ""
+timeout_seconds = 60
+retries = 0
+max_pages = 200
+# 只读命令白名单，例如 ["metrics.query", "metrics.detail"]。
+allowed_commands = []
+forbidden_commands = []
+# 只有审核过的预期业务错误码才允许映射为 source_unavailable。
+unavailable_resp_codes = []
+
 [platform]
 # 首页登录被授权的业务平台账号。账号密码只通过本次登录请求使用，不写入配置。
 enabled = true

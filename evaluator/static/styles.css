@@ -1080,3 +1080,19 @@ pre { white-space: pre-wrap; overflow-wrap: anywhere; }
   .dual-name-grid, .dual-agent-summaries { grid-template-columns: 1fr; }
   .dual-dim-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
+
+/* 数据接口基准（snapshot / cli） */
+.mode-badge.mode-reference { color: #175cd3; background: #eff8ff; }
+.status-count.ref-ok { color: #027a48; }
+.status-count.ref-true_zero { color: #027a48; }
+.status-count.ref-partial_missing,
+.status-count.ref-caliber_conflict { color: #b54708; }
+.status-count.ref-source_unavailable,
+.status-count.ref-fetch_error { color: #b42318; }
+.status-count.grade-PASS_EXACT,
+.status-count.grade-PASS_WITH_SUPPLEMENT { color: #027a48; }
+.status-count.grade-PARTIAL_ACCEPTABLE { color: #b54708; }
+.status-count.grade-NEEDS_REVIEW { color: #475467; }
+.status-count.grade-FAIL_VALUE_OR_CALIBER,
+.status-count.grade-FAIL_CONFLICT_OR_MISSING,
+.status-count.grade-FAIL_HALLUCINATION { color: #b42318; }

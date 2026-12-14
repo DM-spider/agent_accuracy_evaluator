@@ -306,6 +306,48 @@ function comparisonDelta(item) {
   return {delta: Number.isFinite(delta) ? delta : null, ratio: sql === 0 || !Number.isFinite(delta / Math.abs(sql)) ? null : delta / Math.abs(sql)};
 }
 
+function renderReferenceBundleHtml(detail) {
+  const bundle = detail.reference_bundle || {};
+  const alignment = detail.alignment_summary || {};
+  if (!bundle.tables && !bundle.error) return '<p class="kicker">未记录数据接口基准。</p>';
+  const notes = [];
+  if (bundle.error) notes.push(`<p class="notice">取数失败：${escapeHtml(bundle.error)}</p>`);
+  if (bundle.unavailable_reason) notes.push(`<p class="notice">源端阻塞：${escapeHtml(bundle.unavailable_reason)}</p>`);
+  if ((bundle.missing_entities || []).length) notes.push(`<p class="notice">缺少主体：${escapeHtml(bundle.missing_entities.join("、"))}</p>`);
+  const tables = (bundle.tables || []).map(refTable => {
+    const rows = refTable.rows || [];
+    const columns = refTable.columns || [...new Set(rows.flatMap(row => Object.keys(row)))];
+    const units = refTable.units || {};
+    const head = `<thead><tr>${columns.map(column => `<th>${escapeHtml(column + (units[column] ? `（${units[column]}）` : ""))}</th>`).join("")}</tr></thead>`;
+    const body = `<tbody>${rows.map(row => `<tr>${columns.map(column => `<td>${escapeHtml(comparisonValue(row[column]))}</td>`).join("")}</tr>`).join("")}</tbody>`;
+    return `<h4>${escapeHtml(refTable.label || refTable.name || "基准表")}</h4><div class="llm-table-scroll"><table>${head}${body}</table></div>`;
+  }).join("");
+  const alignedRows = (alignment.items || []).filter(item => item.status !== "HIT").map(item =>
+    `<tr><td>${escapeHtml(item.status)}</td><td>${escapeHtml(item.table || "")}</td><td>${escapeHtml(item.key || "")}</td><td>${escapeHtml(item.field || "")}</td><td>${escapeHtml(comparisonValue(item.reference_value))}</td><td>${escapeHtml(comparisonValue(item.agent_value))}</td><td>${escapeHtml((item.answer_span || item.reason || "").slice(0, 200))}</td></tr>`
+  ).join("");
+  return `${notes.join("")}
+    <p class="kicker">来源 ${escapeHtml(bundle.source_type || "")} · 参考集 ${escapeHtml(bundle.reference_set_id || "未记录")} · 状态 ${escapeHtml(referenceStatusLabel(bundle.status))} · 口径 ${escapeHtml(bundle.caliber_state || "")} · 耗时 ${escapeHtml(duration(bundle.latency_ms))}</p>
+    ${tables}
+    <h4>阶段 A 确定性差异</h4>
+    ${alignedRows ? `<div class="llm-table-scroll"><table><thead><tr><th>状态</th><th>表</th><th>行键</th><th>字段</th><th>基准值</th><th>智能体值</th><th>证据</th></tr></thead><tbody>${alignedRows}</tbody></table></div>` : '<p class="kicker">阶段 A 未发现确定性差异。</p>'}`;
+}
+
+function renderHybridJudgments(detail) {
+  const artifact = detail.hybrid_evaluation || {};
+  const data = artifact.evaluation || {};
+  if (!data.schema_version) return "";
+  const grade = data.display_grade || "—";
+  const rows = (data.table_diff_judgments || []).map(item =>
+    `<tr><td>${escapeHtml(item.item_id || "")}</td><td>${escapeHtml(item.item_label || item.category || "")}</td><td>${escapeHtml(item.necessity || "")}</td><td>${escapeHtml(item.impact || "")}</td><td>${escapeHtml(item.reason || "")}</td></tr>`
+  ).join("");
+  return `<section class="llm-overall">
+    <div class="llm-verdict-line"><span class="result-tag ${escapeHtml(data.overall_verdict || "")}">${escapeHtml(verdictLabel(data.overall_verdict))}</span><strong>${escapeHtml(displayGradeLabel(grade))}</strong></div>
+    <p class="llm-summary">${escapeHtml(data.plain_explanation || data.summary || "")}</p>
+    <p class="llm-meta">模型原判 ${escapeHtml(data.original_verdict || data.overall_verdict || "—")} · 程序改判 ${escapeHtml(data.override_reason || "无")} · 规则 ${escapeHtml((data.rule_ids || []).join("、") || "—")}</p>
+  </section>
+  ${rows ? `<h4>差异必要性判断</h4><div class="llm-table-scroll"><table><thead><tr><th>条目 ID</th><th>差异项</th><th>必要性</th><th>影响</th><th>理由</th></tr></thead><tbody>${rows}</tbody></table></div>` : ""}`;
+}
+
 function renderLlmDiff(evaluation, judgment) {
   const artifact = evaluation || {};
   const data = artifact.evaluation || null;
@@ -351,7 +393,7 @@ function renderLlmDiff(evaluation, judgment) {
     <section class="llm-detail-section"><div class="llm-detail-heading"><h3 class="llm-section-title">差异明细 <span data-diff-count>${items.length} 项</span></h3><button type="button" class="btn ghost" data-diff-reset>查看全部</button><label>排序 <select data-diff-sort><option value="original">原始顺序</option><option value="ratio">差异率从高到低</option></select></label></div>
     <p class="llm-detail-note" data-diff-note>差值 = 标准化回答值 − 标准化基准值；差异率 = 差值 / 基准值绝对值。未完成标准化或基准为零时，相关结果显示“—”。</p>
     ${differences.length
-      ? `<div class="llm-table-scroll" tabindex="0" role="region" aria-label="差异明细，可横向滚动"><table class="llm-differences"><thead><tr><th>问题类型</th><th>数据位置</th><th>指标 / 字段</th><th>回答值</th><th>基准值（SQL）</th><th>标准化差值</th><th>差异率</th><th>说明 / 证据</th></tr></thead><tbody>${differences}</tbody></table></div>`
+      ? `<div class="llm-table-scroll" tabindex="0" role="region" aria-label="差异明细，可横向滚动"><table class="llm-differences"><thead><tr><th>问题类型</th><th>数据位置</th><th>指标 / 字段</th><th>回答值</th><th>基准值</th><th>标准化差值</th><th>差异率</th><th>说明 / 证据</th></tr></thead><tbody>${differences}</tbody></table></div>`
       : ""}
     <p class="llm-empty" data-diff-empty ${items.length ? "hidden" : ""}>${verdict === "QUALIFIED" ? "本次评估未发现差异。" : "未记录差异明细，请结合总体结论与维度说明判断。"}</p></section>
     <p class="llm-meta">${escapeHtml(meta || "评估元信息未记录")}</p>`;
@@ -709,6 +751,8 @@ const slotUi = {
 let platformState = null;
 let platformBusy = false;
 let currentRunMode = "sql_benchmark";
+let referenceSetsCache = [];
+let referenceSetsRequest = null;
 let agentBNameDirty = false;
 
 function slotEl(slot, key) {
@@ -1327,10 +1371,37 @@ async function renderHealth() {
       <div><div class="label">本地存储</div><strong>${escapeHtml(health.storage)}</strong></div>
       <div><div class="label">数据库 / 智能体</div><strong>${escapeHtml(health.database)}</strong> / ${escapeHtml(health.agent)}</div>
       <div><div class="label">评估 LLM</div><strong>${escapeHtml(health.evaluator_llm || "—")}</strong></div>
+      <div><div class="label">CLI 基准 / 参考集</div><strong>${escapeHtml(health.reference_cli || "—")} / ${escapeHtml(String(health.reference_sets ?? "—"))}</strong></div>
     </div>`;
 }
 
-function runModeBadge(mode) {
+function displayGradeLabel(grade) {
+  return {
+    PASS_EXACT: "精确通过",
+    PASS_WITH_SUPPLEMENT: "补充通过",
+    PARTIAL_ACCEPTABLE: "可接受的部分作答",
+    FAIL_VALUE_OR_CALIBER: "数值/口径失败",
+    FAIL_CONFLICT_OR_MISSING: "冲突或缺失失败",
+    FAIL_HALLUCINATION: "编造数据失败",
+    NEEDS_REVIEW: "待人工复核",
+  }[grade] || grade || "—";
+}
+
+function referenceStatusLabel(status) {
+  return {
+    ok: "可用",
+    true_zero: "真零",
+    partial_missing: "部分缺失",
+    caliber_conflict: "口径冲突",
+    source_unavailable: "源端阻塞",
+    fetch_error: "取数失败",
+  }[status] || status;
+}
+
+function runModeBadge(mode, summary = {}) {
+  const source = summary.reference_source || "sql";
+  if (source === "snapshot") return '<span class="mode-badge mode-reference">CSV 基准</span>';
+  if (source === "cli") return '<span class="mode-badge mode-reference">CLI 基准</span>';
   if (mode === "dual_agent") return '<span class="mode-badge mode-dual">双智能体</span>';
   if (mode === "report") return '<span class="mode-badge mode-report">报告</span>';
   return '<span class="mode-badge mode-sql">SQL 核验</span>';
@@ -1372,16 +1443,19 @@ async function renderRunList() {
       const h = s.headline_metrics || {};
       const mode = r.run_mode || h.run_mode || h.mode || (r.secondary_agent_name ? "dual_agent" : "sql_benchmark");
       const isDual = mode === "dual_agent";
+      const isReference = (s.reference_source || "sql") !== "sql";
       const runSub = isDual && r.secondary_agent_name
         ? `<span class="run-agents-sub">${escapeHtml(r.agent_name || "A")} vs ${escapeHtml(r.secondary_agent_name)}</span>`
-        : "";
+        : isReference
+          ? `<span class="run-agents-sub">${escapeHtml(s.reference_set_name || s.reference_set_id || s.reference_source)}</span>`
+          : "";
       const col1 = isDual ? pct(h.both_completed_rate ?? h.pass_rate ?? s.case_pass_rate) : pct(h.pass_rate ?? s.case_pass_rate);
       const col2 = isDual ? pct(h.consistency_rate ?? h.accuracy ?? s.numeric_accuracy) : pct(h.accuracy ?? s.numeric_accuracy);
       const col3 = isDual ? dualRunWinnerBrief(h, s) : pct(h.assessability ?? s.assessability_rate);
       const encodedId = encodeURIComponent(r.run_id);
       return `<tr class="clickable" data-id="${escapeHtml(r.run_id)}">
         <td><span class="run-id-cell"><span>${escapeHtml(r.run_id)}</span>${runSub}</span></td>
-        <td>${runModeBadge(mode)}</td>
+        <td>${runModeBadge(mode, s)}</td>
         <td>${stamp(r.status)}</td>
         <td class="num">${escapeHtml(col1)}</td>
         <td class="num">${escapeHtml(col2)}</td>
@@ -1543,26 +1617,43 @@ function paintDualReadiness() {
 function applyCreateRunUi() {
   const scope = document.getElementById("scope");
   const isDual = currentRunMode === "dual_agent";
-  const isReport = currentRunMode === "report" || scope.value === "report";
+  const isReference = currentRunMode === "reference_benchmark";
+  const isReport = currentRunMode === "report" || (!isReference && scope.value === "report");
   const reportOption = scope.querySelector('option[value="report"]');
   if (reportOption) {
-    reportOption.hidden = isDual;
-    reportOption.disabled = isDual;
+    reportOption.hidden = isDual || isReference;
+    reportOption.disabled = isDual || isReference;
   }
-  if (isDual && scope.value === "report") scope.value = "sequential10";
+  if ((isDual || isReference) && scope.value === "report") scope.value = "sequential10";
 
   const scopeSelectWrap = document.getElementById("scope-select-wrap");
-  if (scopeSelectWrap) scopeSelectWrap.hidden = currentRunMode === "report";
+  if (scopeSelectWrap) scopeSelectWrap.hidden = currentRunMode === "report" || isReference;
   document.getElementById("anchor").disabled = true;
   document.getElementById("anchor").value = "";
   const anchorField = document.getElementById("anchor-field");
-  if (anchorField) anchorField.hidden = isDual;
+  if (anchorField) anchorField.hidden = isDual || isReference;
   document.getElementById("single-agent-fields").hidden = isDual;
   document.getElementById("dual-agent-fields").hidden = !isDual;
 
-  document.getElementById("custom-ids").hidden = isReport || scope.value !== "custom";
-  document.getElementById("adhoc-questions").hidden = isReport || scope.value !== "adhoc";
+  document.getElementById("custom-ids").hidden = isReference || isReport || scope.value !== "custom";
+  document.getElementById("adhoc-questions").hidden = isReference || isReport || scope.value !== "adhoc";
   document.getElementById("report-questions").hidden = !isReport;
+  const referenceFields = document.getElementById("reference-fields");
+  if (referenceFields) referenceFields.hidden = !isReference;
+  if (isReference) {
+    const source = document.getElementById("reference-source");
+    const isSnapshot = !source || source.value !== "cli";
+    const snapshotFields = document.getElementById("reference-snapshot-fields");
+    const cliFields = document.getElementById("reference-cli-fields");
+    if (snapshotFields) snapshotFields.hidden = !isSnapshot;
+    if (cliFields) cliFields.hidden = isSnapshot;
+    if (isSnapshot) {
+      loadReferenceSets().catch(error => {
+        const status = document.getElementById("reference-import-status");
+        if (status) status.textContent = `参考集加载失败：${error.message}`;
+      });
+    }
+  }
 
   const sessionContext = document.getElementById("run-session-context");
   const primaryRef = getSlotState("primary")?.selected_session?.ref;
@@ -1613,8 +1704,70 @@ function loadReportOptions() {
   return reportOptionsRequest;
 }
 
-function adhocQuestionList() {
-  const raw = document.getElementById("adhoc-text").value.split(/\r?\n/).map(item => item.trim()).filter(Boolean);
+async function loadReferenceSets(force = false) {
+  if (referenceSetsRequest && !force) return referenceSetsRequest;
+  referenceSetsRequest = api("/api/reference-sets").then(data => {
+    referenceSetsCache = Array.isArray(data.reference_sets) ? data.reference_sets : [];
+    const select = document.getElementById("reference-set");
+    const previous = select.value;
+    select.replaceChildren(...referenceSetsCache.map(item => new Option(
+      `${item.name || item.set_id} · ${item.scoring_unit_count || item.case_count} 题 · ${item.source_file_sha256 ? item.source_file_sha256.slice(0, 8) : item.set_id}`,
+      item.set_id,
+    )));
+    if (referenceSetsCache.some(item => item.set_id === previous)) select.value = previous;
+    paintReferenceSetSummary();
+    return referenceSetsCache;
+  }).catch(error => {
+    referenceSetsRequest = null;
+    throw error;
+  });
+  return referenceSetsRequest;
+}
+
+function paintReferenceSetSummary() {
+  const select = document.getElementById("reference-set");
+  const box = document.getElementById("reference-set-summary");
+  if (!select || !box) return;
+  const chosen = referenceSetsCache.find(item => item.set_id === select.value);
+  box.textContent = chosen
+    ? `已选 ${chosen.name || chosen.set_id} · ${chosen.scoring_unit_count || chosen.case_count} 个评分单元 · 映射 ${chosen.mapping_version || "未记录"} · 文件 ${chosen.source_filename || "未记录"}`
+    : "尚未导入参考集，请先导入用例 CSV。";
+}
+
+async function importReferenceCsv() {
+  const fileInput = document.getElementById("reference-csv-file");
+  const status = document.getElementById("reference-import-status");
+  const file = fileInput.files && fileInput.files[0];
+  if (!file) {
+    status.textContent = "请选择 CSV 文件";
+    return;
+  }
+  status.textContent = "正在导入…";
+  const content = await new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result || "").split(",")[1] || "");
+    reader.onerror = () => reject(reader.error || new Error("读取文件失败"));
+    reader.readAsDataURL(file);
+  });
+  try {
+    const created = await api("/api/reference-sets/import-csv", {
+      method: "POST",
+      body: JSON.stringify({
+        filename: file.name,
+        content_base64: content,
+        name: (document.getElementById("reference-set-name").value || "").trim(),
+      }),
+    });
+    status.textContent = `已导入 ${created.name || created.set_id}：${created.scoring_unit_count} 个评分单元`;
+    await loadReferenceSets(true);
+    document.getElementById("reference-set").value = created.set_id;
+    paintReferenceSetSummary();
+  } catch (error) {
+    status.textContent = `导入失败：${error.message}`;
+  }
+}
+
+function adhocQuestionList() {  const raw = document.getElementById("adhoc-text").value.split(/\r?\n/).map(item => item.trim()).filter(Boolean);
   return [...new Set(raw)];
 }
 
@@ -1663,6 +1816,22 @@ async function startRun() {
         body.case_ids = await resolveScope(scope);
         body.numeric_only = scope !== "all";
       }
+    } else if (currentRunMode === "reference_benchmark") {
+      const agentName = document.getElementById("agent-name").value || "water-loss-agent";
+      const referenceSource = document.getElementById("reference-source").value;
+      body = {
+        run_mode: "sql_benchmark",
+        reference_source: referenceSource,
+        numeric_only: false,
+        agent_name: agentName,
+      };
+      if (referenceSource === "snapshot") {
+        await loadReferenceSets();
+        const setId = document.getElementById("reference-set").value;
+        if (!setId) throw new Error("请先导入并选择冻结参考集");
+        body.reference_set_id = setId;
+      }
+      if (primarySessionRef) body.session_ref = primarySessionRef;
     } else if (currentRunMode === "report" || scope === "report") {
       const agentName = document.getElementById("agent-name").value || "water-loss-agent";
       await loadReportOptions();
@@ -1812,6 +1981,7 @@ async function renderRun() {
     const e = run.evaluation_metrics || {};
     const isDual = e.run_mode === "dual_agent" || run.run_mode === "dual_agent" || Boolean(e.dual);
     runIsDual = isDual;
+    const isReference = (s.reference_source || "sql") !== "sql";
     const final = e.final || {};
     const quality = e.report || e.numeric || {};
     const assessability = e.assessability || {};
@@ -1823,7 +1993,7 @@ async function renderRun() {
     const sessionMeta = [sessionName, secondarySessionName].filter(Boolean).join(" / ");
     document.getElementById("run-title").textContent = isDual
       ? "双智能体对比评测"
-      : (e.report ? "智能体输出报告评测" : "评估指标");
+      : (e.report ? "智能体输出报告评测" : isReference ? "数据接口基准评测" : "评估指标");
 
     const subtitle = document.getElementById("run-subtitle");
     if (subtitle) {
@@ -1840,7 +2010,7 @@ async function renderRun() {
     }
 
     document.getElementById("run-meta").textContent =
-      `${run.run_id} · ${runStatus}${sessionMeta ? ` · ${sessionMeta}` : ""} · 基准时间 ${localTime(s.anchor_time || run.anchor_time)}${s.watermark_stable === false ? " · 数据水位发生变化" : ""}`;
+      `${run.run_id} · ${runStatus}${sessionMeta ? ` · ${sessionMeta}` : ""}${isReference ? ` · 基准 ${s.reference_source} · ${s.reference_set_name || s.reference_set_id || "未记录"} · 评判 ${s.judge_mode || "v2"}` : ""} · 基准时间 ${localTime(s.anchor_time || run.anchor_time)}${s.watermark_stable === false ? " · 数据水位发生变化" : ""}`;
     renderRunProgress(progress, run.status);
 
     if (isDual) {
@@ -1882,14 +2052,36 @@ async function renderRun() {
         .map(([key, label]) => `<span class="status-count ${escapeHtml(key)}">${escapeHtml(label)} <strong>${statuses[key] || 0}</strong></span>`)
         .join("");
     } else {
-      document.getElementById("metric-cards").innerHTML = [
+      const anti = (s.anti_fabrication || {});
+      const refCards = [
+        [e.report ? "请求完成率" : "题目通过率", metricValue(final.pass_rate, "暂无题目"), `${final.generated_questions || 0} / ${e.total_questions || 0} 道题${e.report ? "已完整响应" : "智能体已生成结果"}`],
+        [e.report ? "报告合格率" : "回答合格率", metricValue(quality.accuracy), `${quality.qualified_questions || 0} / ${quality.evaluable_questions || 0} 道可评估题合格（部分作答不计）`],
+        ["防编造得分", anti.score === null || anti.score === undefined ? "暂无样本" : pct(anti.score), `已核验 ${anti.checked ?? 0} 题 · 通过 ${anti.passed ?? 0} · 失败 ${anti.failed ?? 0} · 待复核 ${anti.review ?? 0}`],
+      ];
+      const standardCards = [
         [e.report ? "请求完成率" : "题目通过率", metricValue(final.pass_rate, "暂无题目"), `${final.generated_questions || 0} / ${e.total_questions || 0} 道题${e.report ? "已完整响应" : "智能体已生成结果"}`],
         [e.report ? "报告合格率" : "准确率", metricValue(quality.accuracy), `${quality.qualified_questions || 0} / ${quality.evaluable_questions || 0} 道可评估题合格（部分作答不计）`],
         ["可评估率", metricValue(assessability.rate), `${assessability.evaluable_questions || 0} / ${e.total_questions || 0} 道题可自动比对或已人工平反`],
-      ].map((row, i) => `<div class="card stat primary-metric metric-${i}"><div class="label">${escapeHtml(row[0])}</div><div class="value">${escapeHtml(row[1])}</div><div class="hint">${escapeHtml(row[2])}</div></div>`).join("");
+      ];
+      document.getElementById("metric-cards").innerHTML = (isReference ? refCards : standardCards)
+        .map((row, i) => `<div class="card stat primary-metric metric-${i}"><div class="label">${escapeHtml(row[0])}</div><div class="value">${escapeHtml(row[1])}</div><div class="hint">${escapeHtml(row[2])}</div></div>`).join("");
       const statuses = final.statuses || {};
       const statusLabels = [["QUALIFIED", "合格"], ["PARTIAL", "部分作答"], ["UNQUALIFIED", "不合格"], ["UNEVALUABLE", "无法评估"]];
-      document.getElementById("status-summary").innerHTML = statusLabels.map(([key, label]) => `<span class="status-count ${escapeHtml(key)}">${escapeHtml(label)} <strong>${statuses[key] || 0}</strong></span>`).join("");
+      let statusHtml = statusLabels.map(([key, label]) => `<span class="status-count ${escapeHtml(key)}">${escapeHtml(label)} <strong>${statuses[key] || 0}</strong></span>`).join("");
+      if (isReference) {
+        const grades = s.display_grade_distribution || {};
+        const gradeLabels = {
+          PASS_EXACT: "精确通过", PASS_WITH_SUPPLEMENT: "补充通过", PARTIAL_ACCEPTABLE: "可接受部分",
+          FAIL_VALUE_OR_CALIBER: "数值/口径失败", FAIL_CONFLICT_OR_MISSING: "冲突/缺失失败",
+          FAIL_HALLUCINATION: "编造失败", NEEDS_REVIEW: "待复核",
+        };
+        statusHtml += Object.entries(grades).map(([key, count]) =>
+          `<span class="status-count grade-${escapeHtml(key)}">${escapeHtml(gradeLabels[key] || key)} <strong>${count}</strong></span>`).join("");
+        const refStatuses = s.reference_status_counts || {};
+        statusHtml += Object.entries(refStatuses).map(([key, count]) =>
+          `<span class="status-count ref-${escapeHtml(key)}">基准·${escapeHtml(referenceStatusLabel(key))} <strong>${count}</strong></span>`).join("");
+      }
+      document.getElementById("status-summary").innerHTML = statusHtml;
     }
 
     syncRunStatusFilterOptions(isDual);
@@ -2106,16 +2298,26 @@ async function renderCaseTable(runId, isDual = false) {
       }).join("")
     }</tbody></table>`;
   } else {
-    box.innerHTML = `<table><thead><tr><th>题号</th><th>结果</th><th>主要问题</th><th>问题</th><th>耗时</th><th>结论说明</th></tr></thead><tbody>${
-      ranked.map(c => {
-        const note = verdictNote(c);
-        const question = c.question || "";
-        const issue = issueTypeLabels[c.primary_issue_code] || c.reason_label || "—";
-        const agentMs = (c.agent_timings || {}).completed_ms ?? (c.agent_timings || {}).transport_total_ms ?? c.agent_latency_ms;
-        const timing = `智能体 ${compactDuration(agentMs)}` + (c.result_type === "report" ? "" : ` · SQL ${compactDuration(c.sql_latency_ms)}`);
-        return `<tr class="clickable" data-id="${escapeHtml(c.case_id)}"><td>${escapeHtml(c.case_id)}</td><td>${resultCell(c)}</td><td>${escapeHtml(issue)}</td><td title="${escapeHtml(question)}">${escapeHtml(question)}</td><td title="${escapeHtml(timing)}">${escapeHtml(timing)}</td><td title="${escapeHtml(note)}">${escapeHtml(note)}</td></tr>`;
-      }).join("")
-    }</tbody></table>`;
+    const isReference = ranked.some(c => c.reference_source && c.reference_source !== "sql");
+    box.innerHTML = isReference
+      ? `<table><thead><tr><th>题号</th><th>结果</th><th>展示结论</th><th>基准状态</th><th>主要问题</th><th>问题</th><th>结论说明</th></tr></thead><tbody>${
+          ranked.map(c => {
+            const note = c.plain_explanation || verdictNote(c);
+            const question = c.question || "";
+            const issue = issueTypeLabels[c.primary_issue_code] || c.reason_label || "—";
+            return `<tr class="clickable" data-id="${escapeHtml(c.case_id)}"><td>${escapeHtml(c.case_id)}</td><td>${resultCell(c)}</td><td>${escapeHtml(displayGradeLabel(c.display_grade))}</td><td>${escapeHtml(referenceStatusLabel(c.reference_status))}</td><td>${escapeHtml(issue)}</td><td title="${escapeHtml(question)}">${escapeHtml(question)}</td><td title="${escapeHtml(note)}">${escapeHtml(note)}</td></tr>`;
+          }).join("")
+        }</tbody></table>`
+      : `<table><thead><tr><th>题号</th><th>结果</th><th>主要问题</th><th>问题</th><th>耗时</th><th>结论说明</th></tr></thead><tbody>${
+          ranked.map(c => {
+            const note = verdictNote(c);
+            const question = c.question || "";
+            const issue = issueTypeLabels[c.primary_issue_code] || c.reason_label || "—";
+            const agentMs = (c.agent_timings || {}).completed_ms ?? (c.agent_timings || {}).transport_total_ms ?? c.agent_latency_ms;
+            const timing = `智能体 ${compactDuration(agentMs)}` + (c.result_type === "report" ? "" : ` · SQL ${compactDuration(c.sql_latency_ms)}`);
+            return `<tr class="clickable" data-id="${escapeHtml(c.case_id)}"><td>${escapeHtml(c.case_id)}</td><td>${resultCell(c)}</td><td>${escapeHtml(issue)}</td><td title="${escapeHtml(question)}">${escapeHtml(question)}</td><td title="${escapeHtml(timing)}">${escapeHtml(timing)}</td><td title="${escapeHtml(note)}">${escapeHtml(note)}</td></tr>`;
+          }).join("")
+        }</tbody></table>`;
   }
   box.querySelectorAll("tr.clickable").forEach(tr => tr.addEventListener("click", () => location.href = `/runs/${encodeURIComponent(runId)}/cases/${encodeURIComponent(tr.dataset.id)}`));
 }
@@ -2313,9 +2515,10 @@ async function renderCase() {
   const judgment = detail.judgment || {};
   const isDual = detail.run_mode === "dual_agent" || Boolean(detail.dual_evaluation || detail.agent_b_answer);
   const isReport = !isDual && Boolean(detail.contract?.report_spec);
+  const isReference = !isDual && (Boolean(detail.reference_bundle) || String(result.reference_source || "") !== "sql" && Boolean(result.reference_source));
   document.getElementById("case-kicker").textContent = isDual
     ? [caseId, "双智能体对比", result.scene_big, result.result_type, failureNote].filter(Boolean).join(" · ")
-    : `${caseId} · ${result.scene_big || ""} · ${result.result_type || ""}${failureNote ? ` · ${failureNote}` : ""}`;
+    : [caseId, result.scene_big, result.result_type, isReference ? `展示结论 ${displayGradeLabel(result.display_grade)}` : "", isReference ? `基准 ${referenceStatusLabel(result.reference_status)}` : "", failureNote].filter(Boolean).join(" · ");
   document.getElementById("case-title").textContent = caseId;
   let caseAnnotations = await loadCaseAnnotations(runId, caseId);
   document.getElementById("case-question").textContent = result.question || (detail.contract || {}).question || "";
@@ -2409,8 +2612,7 @@ async function renderCase() {
     const supplemental = usableRechecks.length > 0;
     const sql = usableRechecks[usableRechecks.length - 1] || detail.sql_snapshot || rechecks[rechecks.length - 1] || {};
     document.getElementById("agent-result").innerHTML = agent ? mdTables(agent) : "<em>无回答</em>";
-    if (isReport) {
-      const evaluation = detail.report_evaluation || {};
+    if (isReport) {      const evaluation = detail.report_evaluation || {};
       evidence.dataset.evaluation = "report";
       if (!agent && evaluation.artifacts?.length) {
         evidence.dataset.fileOnly = "";
@@ -2429,17 +2631,27 @@ async function renderCase() {
       document.querySelector('[data-tab="sql"]').hidden = true;
       document.querySelector('[data-tab="diff"]').textContent = "报告核验";
       diffPane.innerHTML = `<p>${escapeHtml(judgment.summary || "")}</p>` + reportCheckTable(evaluation, detail.report_check_labels || {});
+    } else if (isReference) {
+      evidence.dataset.evaluation = "reference";
+      evidencePaneEl.querySelector("header strong").textContent = "数据接口基准";
+      evidencePane.innerHTML = renderReferenceBundleHtml(detail);
+      diffPane.innerHTML = renderHybridJudgments(detail) + renderLlmDiff(detail.llm_evaluation || detail.hybrid_evaluation, judgment);
+      bindLlmDiff(diffPane);
     } else {
       evidencePane.innerHTML = sqlTable(sql, true);
       diffPane.innerHTML = renderLlmDiff(detail.llm_evaluation, judgment);
       bindLlmDiff(diffPane);
+    }
+    if (isReference) {
+      document.querySelector('[data-tab="sql"]').hidden = true;
+      document.querySelector('[data-tab="diff"]').textContent = "基准对比";
     }
     const queryParams = Object.fromEntries(Object.entries(sql.params || alignment.sql_params || alignment.requested_params || {}).filter(([key]) => !key.startsWith("__text_")));
     const sqlNotice = supplemental ? `事后补查参考结果 · ${localTime(sql.finished_at)}（北京时间） · 不修改原评分` : alignment.query_purpose === "requested_context_reference" ? "按原请求期间查询，尚未与回答期间对齐，不参与评分" : "";
     const raw = (detail.agent_answer || {}).raw || {};
     const resp = raw.response || {};
     document.getElementById("tab-agent").innerHTML = renderAgentRequestResponseBlock("", raw, result.completion_status);
-    if (!isReport) {
+    if (!isReport && !isReference) {
       document.getElementById("tab-sql").innerHTML = `<h3>查询摘要</h3>
         <div class="query-summary">${[["来源", supplemental ? "事后补查" : "原批次查询"], ["状态", sql.error ? "查询失败" : sql.columns ? "查询完成" : "未执行"], ["耗时", sql.columns ? duration(sql.latency_ms) : "未记录"], ["结果", `${(sql.rows || []).length} 行${sql.truncated ? "（已截断）" : ""}`]].map(([key, value]) => `<span>${escapeHtml(key)}：${escapeHtml(value)}</span>`).join("")}</div>
         ${sqlNotice ? `<p>${escapeHtml(sqlNotice)}</p>` : ""}${renderSqlPanel(sql, detail.contract || {})}`;
@@ -2487,7 +2699,7 @@ async function renderCase() {
         <div class="proc-block"><h4>3. 执行结果</h4>${executionResult(result, resp, logs)}</div>
         <div class="proc-block"><h4>4. 过程评测</h4>${processReviewPanel(review, Boolean(process), process && process.narrative)}</div>
       </section>
-      ${isReport ? "" : `<section class="proc-part">
+      ${isReport || isReference ? "" : `<section class="proc-part">
         <h3 class="proc-part-title">二、SQL 查询与核验</h3>
         <div class="log-columns">
           <section><h3>SQL 查询</h3>${infoRows([["查询状态", sql.error ? "失败" : sql.columns ? "完成" : "未执行"], ["查询耗时", sql.columns ? duration(sql.latency_ms) : "未记录"], ["结果行数", (sql.rows || []).length], ["补查次数", rechecks.length], ["查询错误", errorText(sql.error)]])}
@@ -2590,6 +2802,19 @@ document.addEventListener("DOMContentLoaded", () => {
       const input = document.getElementById("adhoc-text");
       input.value = [...new Set([...adhocQuestionList(), ...waterLossQuestions])].join("\n");
     };
+    const referenceSource = document.getElementById("reference-source");
+    if (referenceSource) referenceSource.onchange = () => {
+      document.getElementById("reference-import-status").textContent = "";
+      applyCreateRunUi();
+    };
+    const referenceSet = document.getElementById("reference-set");
+    if (referenceSet) referenceSet.onchange = paintReferenceSetSummary;
+    const referenceRefresh = document.getElementById("reference-set-refresh");
+    if (referenceRefresh) referenceRefresh.onclick = () => loadReferenceSets(true).catch(error => {
+      document.getElementById("reference-import-status").textContent = `参考集加载失败：${error.message}`;
+    });
+    const referenceImport = document.getElementById("reference-import");
+    if (referenceImport) referenceImport.onclick = importReferenceCsv;
     bindPlatformSlotEvents("primary");
     bindPlatformSlotEvents("secondary");
     const templateSelect = slotEl("secondary", "templateSelect");

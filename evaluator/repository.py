@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from evaluator.models import CaseResult, LlmEvaluationArtifact, RunSummary
+from evaluator.reference_models import HybridEvaluationArtifact
 from evaluator.paths import db_path as default_db_path, ensure_runtime, runs_dir as default_runs_dir
 from evaluator.process_trace import add_timeline_timing
 
@@ -87,6 +89,61 @@ CREATE TABLE IF NOT EXISTS platform_sessions (
 );
 """
 
+
+LEGACY_CASE_V2_FIELDS = (
+    "reference_source", "reference_status", "caliber_state",
+    "display_grade", "plain_explanation", "reference_item_count",
+)
+LEGACY_SUMMARY_V2_FIELDS = (
+    "reference_source", "reference_set_id", "reference_set_digest", "reference_set_name",
+    "judge_mode", "reference_status_counts", "display_grade_distribution",
+    "anti_fabrication", "consistency_groups",
+)
+
+
+def case_result_payload(result: CaseResult) -> Dict[str, Any]:
+    """旧 SQL 链路不写出 v2 默认字段，避免旧 extra=forbid 读取器拒绝。"""
+    payload = result.model_dump(mode="json")
+    if result.reference_source == "sql" and not result.reference_status and not result.display_grade:
+        for key in LEGACY_CASE_V2_FIELDS:
+            payload.pop(key, None)
+    return payload
+
+
+def run_summary_payload(summary: RunSummary) -> Dict[str, Any]:
+    payload = summary.model_dump(mode="json")
+    if summary.reference_source == "sql" and summary.judge_mode == "v1" and not summary.reference_set_id:
+        for key in LEGACY_SUMMARY_V2_FIELDS:
+            payload.pop(key, None)
+    return payload
+
+
+def _write_json_atomic(path: Path, payload: Any, *, indent: int = 2) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp = path.with_name(path.name + ".tmp")
+    temp.write_text(json.dumps(payload, ensure_ascii=False, indent=indent, default=str), encoding="utf-8")
+    os.replace(temp, path)
+
+
+def _write_text_atomic(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp = path.with_name(path.name + ".tmp")
+    temp.write_text(text, encoding="utf-8")
+    os.replace(temp, path)
+
+
+def _artifact_payload(artifact: Any) -> Dict[str, Any]:
+    if hasattr(artifact, "model_dump"):
+        return artifact.model_dump(mode="json")
+    return dict(artifact or {})
+
+
+def _artifact_verdict(artifact: Any) -> str:
+    evaluation = getattr(artifact, "evaluation", None) or {}
+    verdict = getattr(evaluation, "overall_verdict", None)
+    if verdict is None and isinstance(evaluation, dict):
+        verdict = evaluation.get("overall_verdict")
+    return verdict.value if hasattr(verdict, "value") else str(verdict or "")
 
 def _now() -> str:
     return datetime.now(timezone(timedelta(hours=8))).isoformat(timespec="seconds")
@@ -232,7 +289,7 @@ class Repository:
 
     def write_json(self, run_id: str, name: str, payload: Any) -> str:
         path = self.run_dir(run_id) / name
-        path.write_text(json.dumps(payload, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
+        _write_json_atomic(path, payload)
         return str(path)
 
     def create_run(self, summary: RunSummary) -> None:
@@ -250,7 +307,7 @@ class Repository:
                     summary.anchor_time,
                     summary.timezone,
                     summary.agent_name,
-                    summary.model_dump_json(),
+                    json.dumps(run_summary_payload(summary), ensure_ascii=False, default=str),
                     _now(),
                     summary.consistency_threshold,
                 ),
@@ -301,37 +358,49 @@ class Repository:
         agent_b_raw: Any = None,
         process_b_payload: Any = None,
         dual_evaluation: Any = None,
+        reference_bundle: Any = None,
+        alignment_summary: Any = None,
+        hybrid_evaluation: Any = None,
     ) -> None:
         case_dir = self.run_dir(run_id) / "cases" / result.case_id
         case_dir.mkdir(parents=True, exist_ok=True)
         if agent_text or agent_raw is not None:
             payload = {"text": agent_text, "raw": agent_raw}
-            (case_dir / "agent_answer.json").write_text(json.dumps(payload, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
+            _write_json_atomic(case_dir / "agent_answer.json", payload)
         if agent_b_text or agent_b_raw is not None:
             payload_b = {"text": agent_b_text, "raw": agent_b_raw}
-            (case_dir / "agent_b_answer.json").write_text(json.dumps(payload_b, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
+            _write_json_atomic(case_dir / "agent_b_answer.json", payload_b)
         if sql_payload is not None:
-            (case_dir / "sql_snapshot.json").write_text(json.dumps(sql_payload, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
+            _write_json_atomic(case_dir / "sql_snapshot.json", sql_payload)
         if logs is not None:
-            (case_dir / "logs.json").write_text(json.dumps(logs, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
+            _write_json_atomic(case_dir / "logs.json", logs)
         if process_payload is not None:
             self._save_process(case_dir, process_payload)
         if process_b_payload is not None:
             self._save_process(case_dir, process_b_payload, process_name="process_b.json", trace_name="trace_b.jsonl")
         if report_evaluation is not None:
-            (case_dir / "report_evaluation.json").write_text(
-                json.dumps(report_evaluation, ensure_ascii=False, indent=2), encoding="utf-8"
-            )
+            _write_json_atomic(case_dir / "report_evaluation.json", report_evaluation)
         if dual_evaluation is not None:
-            dual_payload = (
-                dual_evaluation.model_dump(mode="json")
-                if hasattr(dual_evaluation, "model_dump")
-                else dual_evaluation
-            )
-            (case_dir / "dual_evaluation.json").write_text(
-                json.dumps(dual_payload, ensure_ascii=False, indent=2, default=str), encoding="utf-8"
-            )
-        (case_dir / "result.json").write_text(result.model_dump_json(indent=2), encoding="utf-8")
+            _write_json_atomic(case_dir / "dual_evaluation.json", _artifact_payload(dual_evaluation))
+        if reference_bundle is not None:
+            _write_json_atomic(case_dir / "reference_bundle.json", _artifact_payload(reference_bundle))
+        if alignment_summary is not None:
+            _write_json_atomic(case_dir / "alignment_summary.json", _artifact_payload(alignment_summary))
+        if hybrid_evaluation is not None:
+            payload = _artifact_payload(hybrid_evaluation)
+            existing = case_dir / "hybrid_evaluation.json"
+            if existing.exists():
+                try:
+                    previous = json.loads(existing.read_text(encoding="utf-8"))
+                except ValueError:
+                    previous = {}
+                evaluation_id = f"{result.case_id}-{previous.get('input_hash') or 'unknown'}-{previous.get('created_at') or _now()}"
+                evaluation_id = evaluation_id.replace(":", "").replace(" ", "_").replace("/", "_").replace("+", "_")[:120]
+                history_dir = self.run_dir(run_id) / "llm_evaluations"
+                history_dir.mkdir(parents=True, exist_ok=True)
+                _write_json_atomic(history_dir / f"{evaluation_id}.json", previous)
+            _write_json_atomic(existing, payload)
+        _write_text_atomic(case_dir / "result.json", json.dumps(case_result_payload(result), ensure_ascii=False, indent=2, default=str))
 
         with self._connect() as conn:
             conn.execute(
@@ -353,6 +422,27 @@ class Repository:
                     1 if result.reviewed else 0,
                 ),
             )
+            if hybrid_evaluation is not None:
+                payload = _artifact_payload(hybrid_evaluation)
+                evaluation = payload.get("evaluation") or {}
+                conn.execute(
+                    """INSERT OR REPLACE INTO llm_evaluations
+                    (run_id, case_id, input_hash, verdict, primary_issue_code, confidence, model,
+                     prompt_version, result_path, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (
+                        run_id,
+                        result.case_id,
+                        payload.get("input_hash"),
+                        str(evaluation.get("overall_verdict") or ""),
+                        evaluation.get("primary_issue_code"),
+                        evaluation.get("confidence"),
+                        payload.get("model"),
+                        payload.get("prompt_version"),
+                        str(case_dir / "hybrid_evaluation.json"),
+                        payload.get("created_at"),
+                    ),
+                )
 
     def _save_process(
         self,
@@ -372,11 +462,13 @@ class Repository:
             lines = [json.dumps(item, ensure_ascii=False, default=str) for item in trace]
             (case_dir / trace_name).write_text("\n".join(lines) + "\n", encoding="utf-8")
 
-    def save_llm_evaluation(self, run_id: str, case_id: str, artifact: LlmEvaluationArtifact) -> str:
-        """写入唯一权威的 llm_evaluation.json；覆盖前归档旧版本。"""
+    def save_llm_evaluation(self, run_id: str, case_id: str, artifact: Any) -> str:
+        """写入唯一权威评估文件；v1 与 v2 分文件保存，覆盖前归档旧版本。"""
         case_dir = self.run_dir(run_id) / "cases" / case_id
         case_dir.mkdir(parents=True, exist_ok=True)
-        path = case_dir / "llm_evaluation.json"
+        is_hybrid = isinstance(artifact, HybridEvaluationArtifact) or str(getattr(artifact, "prompt_version", "")) == "v2_hybrid"
+        filename = "hybrid_evaluation.json" if is_hybrid else "llm_evaluation.json"
+        path = case_dir / filename
         if path.exists():
             try:
                 previous = json.loads(path.read_text(encoding="utf-8"))
@@ -386,11 +478,10 @@ class Repository:
             evaluation_id = evaluation_id.replace(":", "").replace(" ", "_").replace("/", "_").replace("+", "_")[:120]
             history_dir = self.run_dir(run_id) / "llm_evaluations"
             history_dir.mkdir(parents=True, exist_ok=True)
-            (history_dir / f"{evaluation_id}.json").write_text(
-                json.dumps(previous, ensure_ascii=False, indent=2, default=str), encoding="utf-8"
-            )
-        payload = artifact.model_dump(mode="json")
-        path.write_text(json.dumps(payload, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
+            _write_json_atomic(history_dir / f"{evaluation_id}.json", previous)
+        payload = _artifact_payload(artifact)
+        _write_json_atomic(path, payload)
+        evaluation = payload.get("evaluation") or {}
         with self._connect() as conn:
             conn.execute(
                 """INSERT OR REPLACE INTO llm_evaluations
@@ -400,26 +491,29 @@ class Repository:
                 (
                     run_id,
                     case_id,
-                    artifact.input_hash,
-                    artifact.evaluation.overall_verdict.value,
-                    artifact.evaluation.primary_issue_code,
-                    artifact.evaluation.confidence,
-                    artifact.model,
-                    artifact.prompt_version,
+                    payload.get("input_hash") or "",
+                    str(evaluation.get("overall_verdict") or ""),
+                    evaluation.get("primary_issue_code"),
+                    evaluation.get("confidence"),
+                    payload.get("model") or "",
+                    payload.get("prompt_version") or "",
                     str(path),
-                    artifact.created_at,
+                    payload.get("created_at") or "",
                 ),
             )
         return str(path)
 
     def load_llm_evaluation(self, run_id: str, case_id: str, *, include_raw: bool = False) -> Optional[Dict[str, Any]]:
-        path = self.run_dir(run_id) / "cases" / case_id / "llm_evaluation.json"
-        if not path.exists():
-            return None
-        payload = json.loads(path.read_text(encoding="utf-8"))
-        if not include_raw:
-            payload.pop("raw_response", None)
-        return payload
+        case_dir = self.run_dir(run_id) / "cases" / case_id
+        for name in ("llm_evaluation.json", "hybrid_evaluation.json"):
+            path = case_dir / name
+            if not path.exists():
+                continue
+            payload = json.loads(path.read_text(encoding="utf-8"))
+            if not include_raw:
+                payload.pop("raw_response", None)
+            return payload
+        return None
 
     def find_reusable_llm_evaluation(
         self, run_id: str, case_id: str, *, input_hash: str, model: str, prompt_version: str
@@ -427,6 +521,13 @@ class Repository:
         current = self.load_llm_evaluation(run_id, case_id)
         if not current:
             return None
+        if prompt_version == "v2_hybrid":
+            # v2 失败/不可评结果不复用，避免把调用失败缓存成结论。
+            if current.get("error"):
+                return None
+            verdict = str((current.get("evaluation") or {}).get("overall_verdict") or "")
+            if verdict == "UNEVALUABLE":
+                return None
         if (
             current.get("input_hash") == input_hash
             and current.get("model") == model
@@ -453,8 +554,13 @@ class Repository:
             result_path = self.runs_dir / run_id / "cases" / item["case_id"] / "result.json"
             if result_path.exists():
                 result = json.loads(result_path.read_text(encoding="utf-8"))
-                for key in ("turn_index", "completion_status", "agent_timings", "alignment"):
-                    item[key] = result.get(key)
+                for key in (
+                    "turn_index", "completion_status", "agent_timings", "alignment",
+                    "reference_source", "reference_status", "caliber_state",
+                    "display_grade", "plain_explanation", "reference_item_count",
+                ):
+                    if key in result:
+                        item[key] = result.get(key)
                 for key in ("agent_b_latency_ms", "agent_b_retries", "agent_b_completion_status", "agent_b_timings"):
                     if key in result:
                         item[key] = result.get(key)
@@ -478,17 +584,21 @@ class Repository:
         detail = dict(cases[case_id])
         detail["sql_rechecks"] = [json.loads(p.read_text(encoding="utf-8")) for p in sorted((case_dir / "sql_rechecks").glob("*.json"))]
         for name in ("result.json", "agent_answer.json", "agent_b_answer.json", "sql_snapshot.json",
-                     "llm_evaluation.json", "report_evaluation.json", "dual_evaluation.json",
+                     "llm_evaluation.json", "hybrid_evaluation.json", "reference_bundle.json",
+                     "alignment_summary.json", "report_evaluation.json", "dual_evaluation.json",
                      "logs.json", "process.json", "process_b.json"):
             path = case_dir / name
             key = name.replace(".json", "")
             if path.exists():
                 payload = json.loads(path.read_text(encoding="utf-8"))
-                if name == "llm_evaluation.json" and isinstance(payload, dict):
+                if name in {"llm_evaluation.json", "hybrid_evaluation.json"} and isinstance(payload, dict):
                     payload.pop("raw_response", None)
                 if name in {"process.json", "process_b.json"} and isinstance(payload, dict) and "tool_covered_ms" not in payload:
                     add_timeline_timing(payload)
                 detail[key] = payload
+                if name == "hybrid_evaluation.json" and "llm_evaluation" not in detail:
+                    # 兼容既有详情/导出读取入口；schema_version=v2 由前端识别。
+                    detail["llm_evaluation"] = payload
         with self._connect() as conn:
             note = conn.execute(
                 "SELECT * FROM review_notes WHERE run_id=? AND case_id=?",
