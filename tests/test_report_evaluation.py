@@ -223,3 +223,242 @@ def test_report_failure_explains_no_headers_separately_from_large_stream():
     answer.error = "STREAM_ERROR:ValueError:STREAM_SIZE_LIMIT"
     result, _ = evaluate_report(ReportJudge(), contract, context, answer)
     assert "流量上限" in result["summary"]
+
+
+def test_upstream_response_failed_surfaces_remote_error_and_elapsed():
+    context = build_run_context(datetime(2026, 12, 14, tzinfo=timezone.utc))
+    contract = report_catalog()[0]
+    answer = AgentAnswer(
+        case_id=contract.case_id,
+        question=contract.question,
+        text="部分输出文本",
+        completion_status="failed",
+        error="REMOTE_RESPONSE.FAILED",
+        latency_ms=341_105,
+        timings={"transport_total_ms": 341_105.0},
+        response_body={
+            "remote_error": {"type": "api_error", "message": "upstream timeout after 340s"},
+        },
+    )
+    result, followup = evaluate_report(ReportJudge(), contract, context, answer)
+    assert followup is None
+    assert result["overall_verdict"] == "UNEVALUABLE"
+    assert result["primary_issue_code"] == "REPORT_REQUEST_FAILED"
+    assert "平台上游返回 response.failed" in result["summary"]
+    assert "341 秒" in result["summary"]
+    assert "api_error: upstream timeout after 340s" in result["summary"]
+    assert result["remote_error"]["type"] == "api_error"
+    assert all("response.failed" in item["reason"] for item in result["dimensions"].values())
+
+
+def test_total_timeout_and_read_timeout_are_distinguished():
+    context = build_run_context(datetime(2026, 12, 14, tzinfo=timezone.utc))
+    contract = report_catalog()[0]
+    total_timeout_answer = AgentAnswer(
+        case_id=contract.case_id,
+        question=contract.question,
+        completion_status="unknown",
+        error="STREAM_ERROR:TimeoutError:STREAM_TOTAL_TIMEOUT",
+        timings={"transport_total_ms": 1_800_120.0},
+    )
+    res_total, _ = evaluate_report(ReportJudge(), contract, context, total_timeout_answer)
+    assert "评测端单题总时长上限" in res_total["summary"]
+    assert "1800 秒" in res_total["summary"]
+
+    read_timeout_answer = AgentAnswer(
+        case_id=contract.case_id,
+        question=contract.question,
+        completion_status="unknown",
+        error="STREAM_ERROR:ReadTimeout",
+        timings={"transport_total_ms": 600_000.0},
+    )
+    res_read, _ = evaluate_report(ReportJudge(), contract, context, read_timeout_answer)
+    assert "平台响应流读取超时" in res_read["summary"]
+
+
+def test_unconfigured_or_disabled_llm_reports_llm_call_failed_not_evidence_insufficient():
+    from evaluator.llm_client import LlmEvaluator
+
+    context = build_run_context(datetime(2026, 12, 14, tzinfo=timezone.utc))
+    contract = report_catalog()[3]  # RPT-004
+    answer = AgentAnswer(
+        case_id=contract.case_id,
+        question=contract.question,
+        text="按当前授权范围，本周（2026-12-14）产销差数据尚未发布，暂无可用数据。",
+        completion_status="completed",
+    )
+    disabled = LlmEvaluator({"enabled": False, "base_url": "https://example.com", "model": "m", "api_key": "k"})
+    res_disabled, _ = evaluate_report(disabled, contract, context, answer)
+    assert res_disabled["overall_verdict"] == "UNEVALUABLE"
+    assert res_disabled["primary_issue_code"] == "LLM_CALL_FAILED"
+    assert res_disabled["llm_status"] == "disabled"
+    assert "已禁用" in res_disabled["summary"]
+
+    unconfigured = LlmEvaluator({"enabled": True, "base_url": "https://example.com", "model": "m", "api_key": ""})
+    res_unconf, _ = evaluate_report(unconfigured, contract, context, answer)
+    assert res_unconf["overall_verdict"] == "UNEVALUABLE"
+    assert res_unconf["primary_issue_code"] == "LLM_CALL_FAILED"
+    assert res_unconf["llm_status"] == "not_configured"
+    assert "未配置" in res_unconf["summary"]
+
+
+def test_llm_failure_modes_are_classified_and_sanitized():
+    context = build_run_context(datetime(2026, 12, 14, tzinfo=timezone.utc))
+    contract = report_catalog()[3]  # RPT-004
+    answer = AgentAnswer(
+        case_id=contract.case_id,
+        question=contract.question,
+        text="按当前授权范围，本周（2026-12-14）暂无产销差数据。",
+        completion_status="completed",
+    )
+
+    class FailingJudge(ReportJudge):
+        def _sanitize(self, text):
+            return str(text).replace("sk-secret", "***")
+
+        def complete_json(self, messages, **kwargs):
+            raise RuntimeError("http_503 Bearer sk-secret")
+
+    res_fail, _ = evaluate_report(FailingJudge(), contract, context, answer)
+    assert res_fail["primary_issue_code"] == "LLM_CALL_FAILED"
+    assert res_fail["llm_status"] == "call_failed"
+    assert "sk-secret" not in json.dumps(res_fail, ensure_ascii=False)
+
+    class InvalidJudge(ReportJudge):
+        def complete_json(self, messages, **kwargs):
+            return ["not-a-dict"]
+
+    res_invalid, _ = evaluate_report(InvalidJudge(), contract, context, answer)
+    assert res_invalid["primary_issue_code"] == "LLM_RESPONSE_INVALID"
+    assert res_invalid["llm_status"] == "invalid_response"
+
+    class SmallLimitJudge(ReportJudge):
+        max_input_chars = 10
+
+    res_large, _ = evaluate_report(SmallLimitJudge(), contract, context, answer)
+    assert res_large["primary_issue_code"] == "LLM_INPUT_TOO_LARGE"
+    assert res_large["llm_status"] == "input_too_large"
+
+    class LowConfidenceJudge(ReportJudge):
+        def complete_json(self, messages, **kwargs):
+            return {"confidence": 0.55, "clarification": None, "checks": {}}
+
+    res_low, _ = evaluate_report(LowConfidenceJudge(), contract, context, answer)
+    assert res_low["primary_issue_code"] == "REPORT_EVIDENCE_INSUFFICIENT"
+    assert res_low["llm_status"] == "low_confidence"
+    assert res_low["confidence"] == 0.55
+    assert "置信度过低" in res_low["summary"]
+
+
+def test_markdown_normalized_evidence_matches_while_hallucination_rejected():
+    context = build_run_context(datetime(2026, 12, 14, tzinfo=timezone.utc))
+    contract = report_catalog()[3]  # RPT-004
+    body = (
+        "### 📊 本周产销差数据状态\n\n"
+        "**当前授权范围**：深圳环境水务集团\n"
+        "**本周范围**：2026-12-14（周一）至 2026-12-20（周日）\n\n"
+        "| 指标 | 状态 |\n|---|---|\n"
+        "| **本周产销差** | **尚未发布，暂无可用数据** |"
+    )
+    answer = AgentAnswer(case_id=contract.case_id, question=contract.question, text=body, completion_status="completed")
+
+    class MarkdownStripJudge(ReportJudge):
+        def complete_json(self, messages, **kwargs):
+            return {
+                "confidence": "0.92",
+                "clarification": None,
+                "checks": {
+                    "body": {"status": "match", "reason": "直接说明数据状态", "evidence": "本周产销差 尚未发布，暂无可用数据"},
+                    "period": {"status": "MATCH", "reason": "对应本周期间", "evidence": "本周范围：2026-12-14（周一）至 2026-12-20（周日）"},
+                    "scope": {"status": "MATCH", "reason": "说明授权范围", "evidence": "当前授权范围：深圳环境水务集团"},
+                    "availability": {"status": "MATCH", "reason": "明确说明暂无数据", "evidence": "本周产销差 | 尚未发布，暂无可用数据"},
+                },
+            }
+
+    res_ok, _ = evaluate_report(MarkdownStripJudge(), contract, context, answer)
+    assert res_ok["overall_verdict"] == "QUALIFIED"
+    assert res_ok["confidence"] == 0.92
+    for dim in res_ok["dimensions"].values():
+        assert dim["status"] == "MATCH"
+        assert dim["evidence"] in body
+
+    class HallucinatingJudge(ReportJudge):
+        def complete_json(self, messages, **kwargs):
+            return {
+                "confidence": 0.95,
+                "clarification": None,
+                "checks": {
+                    key: {"status": "MATCH", "reason": "声称通过", "evidence": "宝安区 99.99% 不存在的引文"}
+                    for key in contract.report_spec.checks
+                },
+            }
+
+    res_bad, _ = evaluate_report(HallucinatingJudge(), contract, context, answer)
+    assert res_bad["overall_verdict"] == "UNEVALUABLE"
+    assert res_bad["primary_issue_code"] == "REPORT_EVIDENCE_INSUFFICIENT"
+    assert all(dim["status"] == "UNKNOWN" and "引文未在正文中定位到" in dim["reason"] for dim in res_bad["dimensions"].values())
+
+
+def test_implicit_and_explicit_report_api_diagnostics_and_no_retry(workbench, monkeypatch):
+    client, settings = workbench
+    settings["database"] = {}
+    settings["evaluator_llm"] = {"enabled": False}
+    sent = []
+
+    def handler(request):
+        from evaluator.platform_session import STREAM_PATH, TASK_CREATE_PATH, TEMPLATE_DETAIL_PATH
+
+        body = json.loads(request.content)
+        if request.url.path == TASK_CREATE_PATH:
+            return httpx.Response(200, json={"respCode": "SUCCESS", "data": {"success": True, "taskId": f"task-{len(sent)}"}})
+        if request.url.path == TEMPLATE_DETAIL_PATH:
+            return httpx.Response(200, json={"respCode": "SUCCESS", "data": {"modelInfo": {"code": "DeepSeek-V4"}}})
+        assert request.url.path == STREAM_PATH
+        sent.append(body)
+        if len(sent) == 1:
+            events = [
+                {"type": "response.created", "session_id": "sess-1", "response": {"id": "resp-1", "status": "in_progress"}},
+                {"type": "response.output_text.delta", "delta": "正在查询龙华区上月数据..."},
+                {"type": "response.failed", "response": {"id": "resp-1", "status": "failed"},
+                 "error": {"type": "api_error", "message": "upstream model timeout"}},
+            ]
+        else:
+            events = [
+                {"type": "response.created", "session_id": "sess-2", "response": {"id": "resp-2", "status": "in_progress"}},
+                {"type": "response.output_text.delta", "delta": "按当前授权范围，本周暂无产销差数据。"},
+                {"type": "response.completed", "response": {"id": "resp-2", "status": "completed"}},
+            ]
+        payload = "".join(f"data: {json.dumps(event, ensure_ascii=False)}\n\n" for event in events)
+        return httpx.Response(200, text=payload, headers={"Content-Type": "text/event-stream"})
+
+    connect_platform(monkeypatch, handler)
+    ref1 = create(client).json()["ref"]
+    r1 = client.post("/api/runs", json={"session_ref": ref1, "report_case_ids": ["RPT-001"]})
+    assert r1.status_code == 200
+    run1_id = r1.json()["run_id"]
+    api.state()["jobs"][run1_id].join(timeout=4)
+
+    ref2 = create(client).json()["ref"]
+    r2 = client.post("/api/runs", json={"session_ref": ref2, "run_mode": "report", "report_case_ids": ["RPT-004"]})
+    assert r2.status_code == 200
+    run2_id = r2.json()["run_id"]
+    api.state()["jobs"][run2_id].join(timeout=4)
+
+    # 隐式与显式报告模式发送的请求字段完全一致，且 RPT-001 失败后不重发
+    assert len(sent) == 2
+    assert set(sent[0]) == set(sent[1]) == {"sessionId", "taskId", "templateId", "modelCode", "message"}
+    assert "taskName" not in sent[0] and "taskName" not in sent[1]
+
+    detail1 = client.get(f"/api/runs/{run1_id}/cases/RPT-001").json()
+    assert client.get(f"/api/runs/{run1_id}").json()["status"] == "INTERRUPTED"
+    assert detail1["result"]["retries"] == 0
+    assert detail1["judgment"]["primary_issue_code"] == "REPORT_REQUEST_FAILED"
+    assert "平台上游返回 response.failed" in detail1["report_evaluation"]["summary"]
+    assert "api_error: upstream model timeout" in detail1["report_evaluation"]["summary"]
+
+    detail2 = client.get(f"/api/runs/{run2_id}/cases/RPT-004").json()
+    assert client.get(f"/api/runs/{run2_id}").json()["status"] == "COMPLETED"
+    assert detail2["judgment"]["final_verdict"] == "UNEVALUABLE"
+    assert detail2["judgment"]["primary_issue_code"] == "LLM_CALL_FAILED"
+    assert detail2["judgment"]["reason_label"] == "评估调用失败"
+    assert "已禁用" in detail2["report_evaluation"]["summary"]
