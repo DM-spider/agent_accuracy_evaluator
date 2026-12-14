@@ -17,6 +17,7 @@ import re
 import subprocess
 import sys
 import time
+import threading
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Protocol, Sequence, Tuple
@@ -38,7 +39,7 @@ MODULE_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.]{0,127}$")
 SENSITIVE_KEY_RE = re.compile(r"(token|secret|password|passwd|cookie|authorization|api[_-]?key)", re.I)
 BEARER_RE = re.compile(r"(Bearer\s+)[A-Za-z0-9._~+/=-]+", re.I)
 SECRET_KV_RE = re.compile(
-    r'((?:cookie|authorization|token|secret|password|passwd|api[_-]?key)\s*[:=]\s*["\']?)([^"\'\s,;}\]]+)',
+    r'((?:cookie|authorization|token|secret|password|passwd|api[_-]?key)["\']?\s*[:=]\s*["\']?)([^"\'\s,;}\]]+)',
     re.I,
 )
 
@@ -122,19 +123,26 @@ class CliReferenceProvider:
 
     def __init__(self, config: Dict[str, Any], *, settings: Optional[Dict[str, Any]] = None):
         cfg = dict(config or {})
-        self.enabled = bool(cfg.get("enabled"))
+        self.enabled = cfg.get("enabled") is True
+        for key in ("allowed_commands", "forbidden_commands", "env_passthrough", "unavailable_resp_codes"):
+            if not isinstance(cfg.get(key, []), list):
+                raise ReferenceProviderError(f"CLI {key} 必须是列表")
         self.adapter = str(cfg.get("adapter") or "leakage_cli")
         self.module = str(cfg.get("module") or "leakage_agent_cli")
         self.executable = str(cfg.get("executable") or sys.executable)
         self.working_dir = str(cfg.get("working_dir") or "")
-        self.timeout_seconds = float(cfg.get("timeout_seconds") or 60)
-        self.retries = max(0, min(int(cfg.get("retries") or 0), 3))
-        self.max_pages = max(1, min(int(cfg.get("max_pages") or 200), 1000))
+        try:
+            self.timeout_seconds = float(cfg.get("timeout_seconds", 60))
+            self.retries = max(0, min(int(cfg.get("retries", 0)), 3))
+            self.max_pages = max(1, min(int(cfg.get("max_pages", 300)), 1000))
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ReferenceProviderError("CLI 时间或分页配置不合法") from exc
         self.allowed_commands = {str(item) for item in (cfg.get("allowed_commands") or []) if str(item)}
         self.forbidden_commands = {str(item) for item in (cfg.get("forbidden_commands") or []) if str(item)}
         self.env_passthrough = [str(item) for item in (cfg.get("env_passthrough") or []) if str(item)]
         self.unavailable_resp_codes = {str(item) for item in (cfg.get("unavailable_resp_codes") or [])}
         self.settings = settings or {}
+        self._clock = threading.local()
         if self.enabled:
             self.validate_config()
 
@@ -142,15 +150,15 @@ class CliReferenceProvider:
     def validate_config(self) -> None:
         if self.adapter != "leakage_cli":
             raise ReferenceProviderError("仅支持 leakage_cli 只读适配器，禁止任意命令模板")
-        if not MODULE_RE.fullmatch(self.module):
+        if not MODULE_RE.fullmatch(self.module) or not all(part.isidentifier() for part in self.module.split(".")):
             raise ReferenceProviderError("CLI module 名称不合法")
         executable = Path(self.executable)
-        if not executable.is_absolute() or not executable.exists() or not executable.is_file():
+        if not executable.is_absolute() or not executable.exists() or not executable.is_file() or not os.access(executable, os.X_OK):
             raise ReferenceProviderError("CLI executable 必须是存在的受信绝对路径")
         workdir = Path(self.working_dir)
         if not self.working_dir or not workdir.is_absolute() or not workdir.exists() or not workdir.is_dir():
             raise ReferenceProviderError("CLI working_dir 必须是存在的受信绝对目录")
-        if self.timeout_seconds <= 0 or self.timeout_seconds > 300:
+        if not 0 < self.timeout_seconds <= 300:
             raise ReferenceProviderError("CLI timeout_seconds 必须在 1-300 秒")
         if not self.allowed_commands:
             raise ReferenceProviderError("CLI 必须配置只读命令白名单")
@@ -158,10 +166,10 @@ class CliReferenceProvider:
         if overlap:
             raise ReferenceProviderError(f"只读白名单与禁用命令冲突：{sorted(overlap)}")
 
-    def _validate_plan(self, spec: ReferenceSpec, contract: CaseContract) -> None:
+    def validate_plan(self, spec: ReferenceSpec, contract: CaseContract) -> None:
         if not self.enabled:
             raise ReferenceProviderError("CLI 基准未启用")
-        if not spec.reviewed:
+        if spec.provider != "cli" or not spec.reviewed or contract.report_spec or contract.sql_template or contract.sql_source:
             raise ReferenceProviderError(f"{contract.case_id}: CLI 只读计划未经审核")
         if not spec.cli_plan:
             raise ReferenceProviderError(f"{contract.case_id}: 缺少 CLI 只读计划")
@@ -176,9 +184,20 @@ class CliReferenceProvider:
                 raise ReferenceProviderError(f"{contract.case_id}: 计划缺少业务唯一键")
             if not step.field_map:
                 raise ReferenceProviderError(f"{contract.case_id}: 计划缺少输出字段白名单")
+            if (not set(step.business_key) <= step.field_map.keys()
+                    or len(set(step.field_map.values())) != len(step.field_map)
+                    or any(not name.strip() or SENSITIVE_KEY_RE.search(name)
+                           for name in (*step.field_map, *step.field_map.values()))):
+                raise ReferenceProviderError("输出字段不安全、重复或缺少业务键")
+            for key, value in step.params.items():
+                if (not COMMAND_RE.fullmatch(key) or key in {"pageNo", "pageNumber", "pageSize"}
+                        or SENSITIVE_KEY_RE.search(key) or not isinstance(value, (str, int, float))
+                        or (isinstance(value, float) and not math.isfinite(value))
+                        or _sanitize_text(str(value)) != str(value) or "\x00" in str(value)):
+                    raise ReferenceProviderError("只读计划包含非法参数")
             paging = METRIC_PAGING if step.kind == "metric" else DETAIL_PAGING
             size = int(step.page_size or paging["page_size"])
-            if size <= 0 or size > paging["page_size"]:
+            if step.page_size == 0 or size <= 0 or size > paging["page_size"]:
                 raise ReferenceProviderError(
                     f"{contract.case_id}: {step.kind} 每页上限 {paging['page_size']}，计划为 {size}"
                 )
@@ -208,17 +227,25 @@ class CliReferenceProvider:
         last_error = ""
         for attempt in range(attempts):
             try:
-                completed = subprocess.run(
-                    args,
-                    cwd=self.working_dir,
-                    env=self._env(),
-                    shell=False,
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    timeout=self.timeout_seconds,
-                )
+                remaining = min(self.timeout_seconds, self._clock.deadline - time.monotonic())
+                if remaining <= 0:
+                    raise ReferenceProviderError("CLI 取数总耗时超限")
+                with subprocess.Popen(
+                    args, cwd=self.working_dir, env=self._env(), shell=False,
+                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL,
+                ) as proc:
+                    timer = threading.Timer(remaining, proc.kill)
+                    timer.start()
+                    try:
+                        output = proc.stdout.read(4 * 1024 * 1024 + 1)
+                        if len(output) > 4 * 1024 * 1024:
+                            proc.kill()
+                            raise ReferenceProviderError("CLI 单页输出超过 4 MiB")
+                        proc.wait()
+                        if not timer.is_alive():
+                            raise subprocess.TimeoutExpired(args, remaining)
+                    finally:
+                        timer.cancel()
             except subprocess.TimeoutExpired:
                 last_error = "timeout"
                 if attempt < attempts - 1:
@@ -227,17 +254,17 @@ class CliReferenceProvider:
                 raise ReferenceProviderError("CLI 超时")
             except OSError as exc:
                 raise ReferenceProviderError(f"CLI 进程无法启动：{type(exc).__name__}") from exc
-            if completed.returncode != 0:
+            if proc.returncode != 0:
                 raise ReferenceProviderError(
-                    f"CLI 进程失败 exit={completed.returncode}: {_sanitize_text(completed.stderr)}"
+                    f"CLI 进程失败 exit={proc.returncode}"
                 )
-            stdout = (completed.stdout or "").strip()
+            stdout = output.strip()
             if not stdout:
                 raise ReferenceProviderError("CLI stdout 为空")
             try:
                 payload = json.loads(stdout)
-            except json.JSONDecodeError as exc:
-                raise ReferenceProviderError(f"CLI stdout 不是单个 JSON 对象：{exc.msg}") from exc
+            except (ValueError, RecursionError) as exc:
+                raise ReferenceProviderError("CLI stdout 不是单个 JSON 对象") from exc
             if not isinstance(payload, dict):
                 raise ReferenceProviderError("CLI stdout 必须是 JSON 对象")
             return payload
@@ -260,13 +287,11 @@ class CliReferenceProvider:
             codes = {str(item) for item in (rule.get("resp_codes") or [])}
             if resp_code not in codes:
                 continue
-            expected_params = rule.get("params") or {}
-            if expected_params and any(
-                str(step.params.get(key)) != str(value) for key, value in expected_params.items()
-            ):
+            expected_params = rule.get("params")
+            if not isinstance(expected_params, dict) or expected_params != step.params:
                 continue
-            contains = str(rule.get("resp_msg_contains") or "")
-            if contains and contains not in resp_msg:
+            contains = str(rule.get("resp_msg_contains") or "").strip()
+            if (resp_code == "1002" and not contains) or (contains and contains not in resp_msg):
                 continue
             return True
         return False
@@ -299,12 +324,16 @@ class CliReferenceProvider:
             params["pageSize"] = page_size
             payload = self._invoke(step.command, params, page)
             resp_code = str(payload.get("respCode") or "")
+            if not re.fullmatch(r"SUCCESS|[0-9]{1,8}", resp_code):
+                return "fetch_error", None, "未识别响应码"
             resp_msg = _sanitize_text(payload.get("respMsg"))
-            if payload.get("ok") is False or resp_code != "SUCCESS":
-                if self._reviewed_business_error(spec, step, resp_code, resp_msg):
-                    return "source_unavailable", {"resp_code": resp_code}, f"审核确认的业务阻塞 {resp_code}: {resp_msg}"
-                return "fetch_error", {"resp_code": resp_code}, f"未审核的响应码 {resp_code or 'UNKNOWN'}: {resp_msg}"
+            if resp_code != "SUCCESS" or payload.get("ok", True) is not True:
+                if not pages_fetched and resp_code and resp_code != "SUCCESS" and self._reviewed_business_error(spec, step, resp_code, resp_msg):
+                    return "source_unavailable", {"resp_code": resp_code}, f"审核确认的业务阻塞 {resp_code}"
+                return "fetch_error", {"resp_code": resp_code}, f"未审核的响应码 {resp_code or 'UNKNOWN'}"
             data = self._payload_data(payload)
+            if page_key in data and (type(data[page_key]) is not int or data[page_key] != page):
+                return "fetch_error", None, "返回页序与请求不一致"
             chunk = data.get(rows_key)
             page_total = data.get(total_key)
             page_count = data.get(pages_key)
@@ -331,7 +360,7 @@ class CliReferenceProvider:
                     return "fetch_error", None, "总数为 0 但总页数异常"
                 pages_fetched += 1
                 break
-            expected_pages = max(1, math.ceil(total / page_size))
+            expected_pages = (total + page_size - 1) // page_size
             if pages != expected_pages:
                 return "fetch_error", None, f"总页数 {pages} 与总数/页大小推算 {expected_pages} 不一致"
             if pages_fetched >= pages:
@@ -341,7 +370,12 @@ class CliReferenceProvider:
             for row in chunk:
                 if not isinstance(row, dict):
                     return "fetch_error", None, "行不是 JSON 对象"
-                missing = [key for key in step.business_key if key not in row]
+                if any(field not in row or isinstance(row[field], (list, dict, bool))
+                       or (isinstance(row[field], float) and not math.isfinite(row[field]))
+                       or (isinstance(row[field], str) and _sanitize_text(row[field]) != row[field])
+                       for field in step.field_map):
+                    return "fetch_error", None, "响应缺列或字段值不合法"
+                missing = [key for key in step.business_key if row[key] is None or not str(row[key]).strip()]
                 if missing:
                     return "fetch_error", None, f"行缺少业务键 {missing}"
                 key = tuple(str(row[field]) for field in step.business_key)
@@ -381,7 +415,6 @@ class CliReferenceProvider:
             "total": total,
             "pages": pages,
             "resp_code": resp_code,
-            "resp_msg": resp_msg,
         }, ""
 
     # ---------- 对外 ----------
@@ -390,7 +423,7 @@ class CliReferenceProvider:
         if spec is None:
             return _fetch_error_bundle(contract.case_id, "契约缺少 reference_spec", ReferenceSourceType.CLI)
         try:
-            self._validate_plan(spec, contract)
+            self.validate_plan(spec, contract)
         except ReferenceProviderError as exc:
             return _fetch_error_bundle(contract.case_id, str(exc), ReferenceSourceType.CLI)
         tables: List[ReferenceTable] = []
@@ -398,6 +431,7 @@ class CliReferenceProvider:
         statuses: List[str] = []
         errors: List[str] = []
         started = time.perf_counter()
+        self._clock.deadline = time.monotonic() + 300
         for step in spec.cli_plan:
             try:
                 status, result, error = self._fetch_step(spec, step)
@@ -422,12 +456,16 @@ class CliReferenceProvider:
                 if status == "fetch_error":
                     break
                 continue
+            measures = {field: contract.measures[field] for field in result["columns"] if field in contract.measures}
             tables.append(
                 ReferenceTable(
                     name=step.label or f"{step.command}_{step.kind}",
                     label=step.label or step.command,
                     shape="table",
                     columns=result["columns"],
+                    units={field: m.unit for field, m in measures.items()},
+                    field_scales={field: m.value_scale for field, m in measures.items()},
+                    tolerances={field: m.tolerance.eps for field, m in measures.items()},
                     rows=result["rows"],
                     row_key=[
                         step.field_map[field] for field in step.business_key if field in step.field_map

@@ -9,6 +9,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import os
 import sys
 import threading
 import time
@@ -36,10 +37,18 @@ from evaluator.table_alignment import build_alignment_summary
 from tests._fakes import FixtureAgentClient
 from tests.test_llm_prompt import evidence as v1_evidence
 
-REAL_CSV = Path(
-    "/Users/jerrywork/Library/Containers/com.tencent.xinWeChat/Data/Documents/"
-    "xwechat_files/wxid_q22dygzkogms12_133f/msg/file/2026-12/用例.csv"
-)
+REAL_CSV = Path(os.environ.get("EVALUATOR_USAGE_CSV", Path(__file__).with_name("usage_fixture.csv")))
+
+
+@pytest.fixture(autouse=True)
+def frozen_usage_month(monkeypatch):
+    """快照中的相对日期按取证月复现，不依赖运行测试时的系统日期。"""
+    from evaluator import api
+    from evaluator.run_context import build_run_context
+
+    monkeypatch.setattr(api, "build_run_context", lambda anchor, **kw: build_run_context("2026-12-14", **kw))
+
+
 V1_PROMPT_HASH = "1f0c373ae0452d2cb110b74bce7c5322555443988cf44b9e22a7e2fd41522b7c"
 
 
@@ -207,6 +216,8 @@ def test_mixed_reference_source_and_missing_set_are_rejected(tmp_path):
     from evaluator.app import app
 
     client = TestClient(app)
+    for body in ({"reference_source": ""}, {"reference_source": "snapshot", "case_ids": []}):
+        assert client.post("/api/runs", json=body).status_code == 400
     for mode in ("report", "dual_agent"):
         response = client.post("/api/runs", json={"run_mode": mode, "reference_source": "snapshot"})
         assert response.status_code == 400
@@ -311,7 +322,7 @@ def test_snapshot_run_end_to_end_exports_and_no_drift(tmp_path, monkeypatch):
         assert not (case_dir / "sql_snapshot.json").exists()
 
     # 替换参考集不会改变已建批次
-    replacement = _import_csv(client, set_id="csv_replacement")
+    replacement = _import_csv(client, set_id=imported["set_id"])
     assert replacement["digest"] == digest or replacement["source_file_sha256"] == imported["source_file_sha256"]
     frozen = client.get(f"/api/runs/{run_id}/cases/QS-01").json()
     assert frozen["reference_bundle"]["reference_set_digest"] == digest
@@ -353,6 +364,7 @@ def test_snapshot_run_end_to_end_exports_and_no_drift(tmp_path, monkeypatch):
     assert html.status_code == 200
     text = html.text
     assert "数据接口 CLI 基准" in text
+    assert "后续 SQL 补查" not in text
     assert "精确通过" in text
     assert "<script>alert(1)</script>" not in text
 
@@ -360,6 +372,13 @@ def test_snapshot_run_end_to_end_exports_and_no_drift(tmp_path, monkeypatch):
     recheck = client.post(f"/api/runs/{run_id}/cases/QS-01/sql-recheck", json={})
     assert recheck.status_code == 400
     assert recheck.json()["detail"]["code"] == "reference_source_sql_unavailable"
+
+    folder = tmp_path / "runs" / run_id / "cases" / "QS-01"
+    (folder / "reference_bundle.json").write_text("{}", encoding="utf-8")
+    damaged = client.get(f"/api/runs/{run_id}/cases/QS-01").json()
+    assert damaged["result"]["status"] == "REVIEW"
+    assert damaged["judgment"]["final_verdict"] == "UNEVALUABLE"
+    assert json.loads((folder / "result.json").read_text())["status"] == "PASS"
 
 
 # ---------------- 4. CLI 失败矩阵 ----------------
@@ -446,7 +465,8 @@ def _cli_contract(tmp_path, scenario: str, *, allow_empty=False, reviewed_error=
             allow_empty=allow_empty,
         )],
         allowed_business_errors=(
-            [{"command": "metrics.query", "resp_codes": ["1002"], "params": {"scenario": "reviewed_1002"}}]
+            [{"command": "metrics.query", "resp_codes": ["1002"], "params": {"scenario": "reviewed_1002"},
+              "resp_msg_contains": "源端不支持"}]
             if reviewed_error else []
         ),
     )
@@ -1046,3 +1066,233 @@ print(json.dumps(out))
         )
         b = provider.resolve(c, None)
         assert b.status == ReferenceStatus.FETCH_ERROR, sc
+
+
+@pytest.mark.parametrize("kind,size,first", [("metric", 100, 0), ("detail", 50, 1)])
+def test_cli_both_paging_protocols(tmp_path, monkeypatch, kind, size, first):
+    contract, provider = _cli_contract(tmp_path, "success")
+    step = contract.reference_spec.cli_plan[0]
+    step.kind, step.page_size = kind, None
+    keys = ("pageNo", "list", "total", "pageCount") if kind == "metric" else (
+        "pageNumber", "result", "totalRows", "totalPage"
+    )
+    calls = []
+
+    def response(command, params, page):
+        calls.append(params[keys[0]])
+        assert params["pageSize"] == size
+        rows = [{"id": n, "value": 0, "cookie": "private"} for n in (
+            range(size) if page == first else [size]
+        )]
+        return {"respCode": "SUCCESS", "data": dict(zip(keys, [page, rows, size + 1, 2]))}
+
+    monkeypatch.setattr(provider, "_invoke", response)
+    bundle = provider.resolve(contract, None)
+    assert bundle.status == ReferenceStatus.OK
+    assert calls == [first, first + 1]
+    assert "private" not in bundle.model_dump_json()
+
+
+@pytest.mark.parametrize("row,page", [
+    ({"id": 1, "value": '{"authorization":"private"}'}, 0),
+    ({"id": 1}, 0), ({"id": None, "value": 0}, 0), ({"id": 1, "value": {}}, 0),
+    ({"id": 1, "value": float("nan")}, 0), ({"id": 1, "value": 0}, 1),
+])
+def test_cli_invalid_projection_and_page(tmp_path, monkeypatch, row, page):
+    contract, provider = _cli_contract(tmp_path, "success")
+    monkeypatch.setattr(provider, "_invoke", lambda *a: {
+        "respCode": "SUCCESS", "data": {"pageNo": page, "total": 1, "pageCount": 1, "list": [row]},
+    })
+    assert provider.resolve(contract, None).status == ReferenceStatus.FETCH_ERROR
+
+
+def test_cli_business_error_requires_exact_parameters(tmp_path):
+    contract, provider = _cli_contract(tmp_path, "reviewed_1002", reviewed_error=True)
+    contract.reference_spec.cli_plan[0].params["period"] = "wrong"
+    assert provider.resolve(contract, None).status == ReferenceStatus.FETCH_ERROR
+
+
+@pytest.mark.parametrize("message", ["", "参数无效，日期错误"])
+def test_cli_business_error_requires_reviewed_message(tmp_path, message):
+    contract, provider = _cli_contract(tmp_path, "reviewed_1002", reviewed_error=True)
+    contract.reference_spec.allowed_business_errors[0]["resp_msg_contains"] = message
+    assert provider.resolve(contract, None).status == ReferenceStatus.FETCH_ERROR
+
+
+def test_cli_timeout_and_stderr_not_disclosed(tmp_path):
+    contract, provider = _cli_contract(tmp_path, "success")
+    module = tmp_path / "fake_cli_provider.py"
+    module.write_text('import sys; print("private", file=sys.stderr); sys.exit(1)')
+    failure = provider.resolve(contract, None)
+    assert failure.status == ReferenceStatus.FETCH_ERROR and "private" not in failure.model_dump_json()
+    module.write_text("import time; time.sleep(3)")
+    provider.timeout_seconds = 0.1
+    assert "超时" in provider.resolve(contract, None).error
+
+
+def test_csv_limits_collision_and_traversal():
+    from evaluator.csv_snapshot_importer import CsvImportError, parse_usage_csv
+
+    header = "编号,标准化问句,期望结果（真实值）,结论判定\n"
+    for bad in ("../x,q,a,b", "a,q,a,b\nA,q,a,b", "x," + "," * 64, "x," + "a" * 140000,
+                "QS-07,q,a,b\nQS-07-1,q,a,b", "x,q,a,b\n" * 501):
+        with pytest.raises(CsvImportError):
+            parse_usage_csv((header + bad).encode(), filename="test.csv")
+
+
+def test_snapshot_rejects_symlink_and_inconsistent_table(tmp_path):
+    from evaluator.csv_snapshot_importer import CsvImportError, load_reference_set, parse_usage_csv, save_reference_set
+
+    reference = parse_usage_csv(REAL_CSV.read_bytes())
+    target = tmp_path / "other.json"
+    target.write_text("unchanged")
+    alias = tmp_path / f"{reference.set_id}.json"
+    alias.symlink_to(target)
+    with pytest.raises(CsvImportError):
+        save_reference_set(reference, tmp_path)
+    assert target.read_text() == "unchanged"
+    alias.unlink()
+    reference.cases[0].bundle.tables[0].row_count += 1
+    save_reference_set(reference, tmp_path)
+    with pytest.raises(CsvImportError):
+        load_reference_set(reference.set_id, tmp_path)
+
+
+def test_stage_b_evidence_bound_to_item():
+    bundle, contract = _contract()
+    text = "| 组织 | 漏损率 | 补充 |\n|---|---|---|\n| A | 5.0% | 其他 |\n\n无关证据"
+    alignment = build_alignment_summary(bundle, contract, text)
+    extra = next(item for item in alignment.items if item.category == "extra_column")
+    for evidence in ["无关证据", "虚构" + extra.answer_span]:
+        payload = _qualified_payload()
+        payload["table_diff_judgments"] = [{
+            "item_id": extra.item_id, "necessity": "ACCEPTABLE_SUPPLEMENT", "evidence": evidence,
+        }]
+        assert _judge(bundle, contract, text, payload)[0].evaluation.overall_verdict == "UNEVALUABLE"
+
+
+def test_period_and_caliber_binding():
+    from evaluator.csv_snapshot_importer import parse_usage_csv
+    from evaluator.table_alignment import _period_equal
+
+    assert not _period_equal("202611", "202511")
+    assert not _period_equal("20261101", "20261130")
+    records = parse_usage_csv(REAL_CSV.read_bytes(), filename="test.csv").cases
+    by_id = {r.bundle.case_id: r for r in records}
+    record = by_id["QS-29"]
+    contract = CaseContract.model_validate(record.contract)
+    for text, expected in [("流程0%，环节66.67%，口径冲突", True), ("流程66.67%，环节0%，口径冲突", False)]:
+        signals = build_alignment_summary(record.bundle, contract, text).signals
+        assert all(signals.calibers_hit.values()) is expected
+    for number, answer in [(37, "无法确认，但评分为82分"), (39, "接口不可用，维修3次"), (40, "无法确认，未恢复供水")]:
+        r = by_id[f"QS-{number}"]
+        artifact, _ = _judge(r.bundle, CaseContract.model_validate(r.contract), answer, _qualified_payload())
+        assert artifact.evaluation.display_grade.value == "FAIL_HALLUCINATION"
+
+
+def test_xlsx_merge_preserves_coordinates_and_zero():
+    from evaluator.exporter import _difference_rows, _sanitize_excel_text
+
+    rows = _difference_rows({"hybrid_evaluation": {"evaluation": {
+        "differences": [{"item_id": "a", "coordinate": {"org": "A"}, "sql_value": 0, "field": "value"}],
+        "table_diff_judgments": [{"item_id": "a", "necessity": "CRITICAL_OMISSION", "reference_value": 99}],
+    }}})
+    assert len(rows) == 1 and rows[0]["coordinates"] == {"org": "A"}
+    assert rows[0]["reference_value"] == 0 and rows[0]["necessity"] == "CRITICAL_OMISSION"
+    assert _sanitize_excel_text(" \x01=1").startswith("'")
+    assert len(_sanitize_excel_text("x" * 50000)) <= 32767
+
+
+def test_legacy_disk_contract_is_frozen(tmp_path):
+    from tests.test_orchestrator import FakeLlmEvaluator, StubSqlExecutor, _answers, _contract as sql_contract
+    from evaluator.orchestrator import Orchestrator
+    from evaluator.repository import Repository
+    from evaluator.run_context import build_run_context
+
+    repo = Repository(db_path=tmp_path / "e.db", runs_dir=tmp_path / "runs")
+    ctx = build_run_context("2026-08-17")
+    Orchestrator(repo, [sql_contract("PASS1")], agent_client=FixtureAgentClient(_answers()),
+                 sql_executor=StubSqlExecutor(), llm_evaluator=FakeLlmEvaluator(),
+                 enable_watermark=False, concurrency=1).start_run(ctx, ["PASS1"])
+    folder = repo.run_dir(ctx.run_id)
+    for path in ["run_context.json", "contracts_snapshot.json", "cases/PASS1/result.json"]:
+        payload = (folder / path).read_text()
+        for key in ["reference_source", "reference_spec", "followup_turns", "consistency_group", "judge_mode", "display_grade"]:
+            assert key not in payload
+    assert "reference_source" not in repo.get_run(ctx.run_id)["summary"]
+
+
+def test_cli_api_run_never_uses_sql_or_watermarks(tmp_path, monkeypatch):
+    from evaluator.app import app
+    from evaluator import orchestrator
+
+    contract, _ = _cli_contract(tmp_path, "success")
+    api, _ = _bootstrap_api(tmp_path, mutate=lambda cfg: cfg.update(reference_cli={
+        "enabled": True, "module": "fake_cli_provider", "executable": sys.executable,
+        "working_dir": str(tmp_path), "allowed_commands": ["metrics.query"],
+    }))
+    api.state()["contracts"] = [contract]
+    calls = []
+
+    def forbidden(*args, **kwargs):
+        calls.append("pg")
+        raise AssertionError("unexpected PG call")
+
+    monkeypatch.setattr(api, "make_pg_connector", forbidden)
+    monkeypatch.setattr(api, "db_password", forbidden)
+    monkeypatch.setattr(orchestrator, "capture_watermark", forbidden)
+    monkeypatch.setattr(api, "client_from_settings", lambda *a, **kw: FixtureAgentClient({
+        contract.case_id: "|编号|值|\n|---|---|\n|1|10|\n|2|20|\n|3|30|",
+    }))
+    monkeypatch.setattr(api, "LlmEvaluator", lambda *a: FakeHybridLlm(_qualified_payload()))
+    client = TestClient(app)
+    assert client.post("/api/runs", json={"reference_source": "cli", "reference_set_id": "x"}).status_code == 400
+    assert client.post("/api/runs", json={"case_ids": [contract.case_id]}).status_code == 400
+    response = client.post("/api/runs", json={"reference_source": "cli"})
+    assert response.status_code == 200, response.text
+    run_id = response.json()["run_id"]
+    run = _wait_run(client, run_id)
+    assert run["status"] == "COMPLETED" and run["summary"]["judge_mode"] == "v2"
+    detail = client.get(f"/api/runs/{run_id}/cases/{contract.case_id}").json()
+    assert detail["reference_bundle"]["status"] == "ok" and "sql_snapshot" not in detail
+    assert detail["reference_bundle"]["executed_commands"][0]["pages"] == 2
+    assert not calls
+
+
+def test_stage_a_uses_exact_table_cell_not_prose_or_other_row():
+    bundle, contract = _contract(table_rows=[{"组织": "A", "漏损率": 5.0}, {"组织": "B", "漏损率": 5.0}])
+    answer = "参考 5.0%\n\n| 组织 | 漏损率 |\n|---|---|\n| A | 5.0% |\n| B | 5.0% |"
+    alignment = build_alignment_summary(bundle, contract, answer)
+    offsets = [item.span_start for item in alignment.items if item.status == "HIT"]
+    assert offsets == [answer.index("5.0%", answer.index("| A")), answer.rindex("5.0%")]
+
+
+@pytest.mark.parametrize("supported", [True, False])
+def test_reference_session_error_stops_followup_and_preserves_identity(tmp_path, monkeypatch, supported):
+    api, _ = _bootstrap_api(tmp_path)
+    from evaluator.app import app
+
+    calls = []
+
+    class BrokenClient(FixtureAgentClient):
+        supports_followups = supported
+
+        def ask(self, case, run_context):
+            calls.append(case.case_id)
+            raise RuntimeError("private-value")
+
+    monkeypatch.setattr(api, "client_from_settings", lambda *a, **kw: BrokenClient({}))
+    client = TestClient(app)
+    imported = _import_csv(client)
+    response = client.post("/api/runs", json={
+        "reference_source": "snapshot", "reference_set_id": imported["set_id"], "case_ids": ["QS-10", "QS-01"],
+    })
+    run_id = response.json()["run_id"]
+    _wait_run(client, run_id)
+    assert calls == (["QS-10"] if supported else ["QS-01"])
+    expected = (["AGENT_FAIL", "NOT_SENT_SESSION_BLOCKED"] if supported else ["FOLLOWUP_UNSUPPORTED", "AGENT_FAIL"])
+    for key, code in zip(["QS-10", "QS-01"], expected):
+        detail = client.get(f"/api/runs/{run_id}/cases/{key}").json()
+        assert detail["reference_source"] == "snapshot"
+        assert detail["judgment"]["reason"] == code
+        assert "private-value" not in json.dumps(detail)

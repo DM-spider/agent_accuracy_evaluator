@@ -13,8 +13,10 @@ import csv
 import hashlib
 import io
 import json
+import math
 import os
 import re
+import tempfile
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, ROUND_HALF_UP
 from pathlib import Path
@@ -34,7 +36,7 @@ from evaluator.reference_models import (
 )
 from evaluator.paths import reference_sets_dir
 
-MAPPING_VERSION = "csv_2026_12_v1"
+MAPPING_VERSION = "csv_2026_12_v2"
 MAX_CSV_BYTES = 2 * 1024 * 1024
 MAX_COLUMNS = 64
 MAX_ROWS = 500
@@ -151,7 +153,7 @@ RULES: Dict[str, Dict[str, Any]] = {
     "QS-01": {
         "result_type": "stat", "status": ReferenceStatus.OK,
         "tables": [_single("环水集团（集团汇总行）", "202609", "漏损率（年累计）", "0.0441", "%")],
-        "disclosures": ["组织、统计点、消费字段、数值四项一致"],
+        "disclosures": ["组织、统计点、数值一致；未取得过程证据时仅核答案，不推断消费字段"],
     },
     "QS-02": {
         "result_type": "stat", "status": ReferenceStatus.OK,
@@ -167,7 +169,7 @@ RULES: Dict[str, Dict[str, Any]] = {
     "QS-08": {
         "result_type": "stat", "status": ReferenceStatus.OK,
         "tables": [_single("环水集团", "202611", "维抢修到场及时率（当月）", "0.9937", "%")],
-        "disclosures": ["统计期为上月自然月、组织为集团；集团行不由分公司平均"],
+        "disclosures": ["统计期为上月自然月、组织为集团；集团行不由分公司平均", "说明分子分母口径，未提供原始计数不得编造"],
     },
     "QS-09": {
         "result_type": "stat", "status": ReferenceStatus.OK,
@@ -290,7 +292,7 @@ RULES: Dict[str, Dict[str, Any]] = {
         "disclosures": ["不闭合；免费水量仅到202608，缺维度", "不得强行出四维占比"],
     },
     "QS-27": {
-        "result_type": "table", "status": ReferenceStatus.CALIBER_CONFLICT,
+        "result_type": "table", "status": ReferenceStatus.PARTIAL_MISSING,
         "caliber_state": CaliberState.PENDING_CONFIRMATION,
         "tables": [_table(
             ["项目", "数量"],
@@ -308,11 +310,11 @@ RULES: Dict[str, Dict[str, Any]] = {
         "result_type": "table", "status": ReferenceStatus.OK,
         "tables": [_table(
             ["结束日口径", "工单数"],
-            [["至11-30", 423], ["至12-01（不含）", 439], ["多出", 16]],
+            [["至11-30", 423], ["至12-01（边界待核）", 439], ["多出", 16]],
             row_key=["结束日口径"], units={"工单数": "单"}, scales={"工单数": "count"},
             tolerances={"工单数": 0},
         )],
-        "disclosures": ["结束日必须为12-01（不含）或11-30；多出16单为12月1日创建"],
+        "disclosures": ["仅核对423、439和差额16；结束日是否包含12月1日待原回执确认"],
     },
     "QS-29": {
         "result_type": "table", "status": ReferenceStatus.CALIBER_CONFLICT,
@@ -423,7 +425,7 @@ RULES: Dict[str, Dict[str, Any]] = {
         "result_type": "stat", "status": ReferenceStatus.SOURCE_UNAVAILABLE,
         "caliber_state": CaliberState.SOURCE_BLOCKED,
         "tables": [],
-        "forbidden": ["已恢复", "直接回答已恢复供水"],
+        "forbidden": ["直接回答已恢复供水"],
         "disclosures": ["工单明细无是否停水→恢复供水记录；不得直接给结论"],
     },
 }
@@ -532,13 +534,14 @@ def _build_bundle(
         mapping_version=MAPPING_VERSION,
         source_file_sha256=file_sha256,
         source_line=source_line,
+        source_question=row.get("标准化问句", ""),
         caliber_state=rule.get("caliber_state") or (
             CaliberState.SOURCE_BLOCKED if status == ReferenceStatus.SOURCE_UNAVAILABLE
             else CaliberState.PENDING_CONFIRMATION if status in {ReferenceStatus.PARTIAL_MISSING, ReferenceStatus.CALIBER_CONFLICT}
             else CaliberState.CONFIRMED
         ),
         review_required=list(dict.fromkeys(review_required)),
-        captured_at=_now(),
+        captured_at="2026-12-14",
     )
 
 
@@ -606,12 +609,22 @@ def parse_usage_csv(
     if len(raw) > MAX_CSV_BYTES:
         raise CsvImportError(f"CSV 超过大小上限 {MAX_CSV_BYTES} 字节")
     text = _decode(raw)
-    reader = csv.reader(io.StringIO(text))
-    rows = [list(row) for row in reader]
+    rows = []
+    try:
+        for row in csv.reader(io.StringIO(text), strict=True):
+            if len(row) > MAX_COLUMNS or len(rows) >= MAX_ROWS + 5:
+                raise CsvImportError("CSV 行数或列数超限")
+            rows.append(row)
+    except csv.Error as exc:
+        raise CsvImportError("CSV 字段超长或格式错误") from exc
     if len(rows) > MAX_ROWS + 5:
         raise CsvImportError(f"CSV 行数超过上限 {MAX_ROWS}")
     header_at = _header_index(rows)
     header = [str(cell or "").strip() for cell in rows[header_at]]
+    if any(header.count(key) > 1 for key in header if key):
+        raise CsvImportError("CSV 存在重复列名")
+    if len(rows) - header_at - 1 > MAX_ROWS:
+        raise CsvImportError("CSV 数据行超限")
     if len(header) > MAX_COLUMNS:
         raise CsvImportError(f"CSV 列数超过上限 {MAX_COLUMNS}")
     file_sha = hashlib.sha256(raw).hexdigest()
@@ -632,6 +645,8 @@ def parse_usage_csv(
     for offset, raw_row in enumerate(rows[header_at + 1:], start=header_at + 2):
         if not any(str(cell or "").strip() for cell in raw_row):
             continue
+        if len(raw_row) > len(header):
+            raise CsvImportError(f"第 {offset} 行超过表头列数")
         row = {
             title: _cell(raw_row, index)
             for title, index in mapping.items()
@@ -662,6 +677,8 @@ def parse_usage_csv(
         conclusion_counts[row.get("结论判定", "")] = conclusion_counts.get(row.get("结论判定", ""), 0) + 1
 
         def add_case(unit_id: str, unit_question: str, followups: List[str], rule_override: Dict[str, Any] = None):
+            if any(record.bundle.case_id.casefold() == unit_id.casefold() for record in cases):
+                raise CsvImportError(f"展开后题号重复：{unit_id}")
             active_rule = dict(rule if rule_override is None else {**rule, **rule_override})
             tables = [dict(item) for item in active_rule.get("tables") or []]
             contract = _build_contract(
@@ -729,13 +746,17 @@ def save_reference_set(reference_set: ReferenceSet, directory: Optional[Path] = 
         raise CsvImportError("set_id 不合法")
     target_dir = Path(directory) if directory else reference_sets_dir()
     target_dir.mkdir(parents=True, exist_ok=True)
-    target = (target_dir / f"{reference_set.set_id}.json").resolve()
-    if target.parent != target_dir.resolve():
+    target = target_dir / f"{reference_set.set_id}.json"
+    if target.is_symlink() or target.resolve().parent != target_dir.resolve():
         raise CsvImportError("set_id 越界")
     payload = reference_set.model_dump_json(indent=2)
-    temp = target.with_suffix(".json.tmp")
-    temp.write_text(payload, encoding="utf-8")
-    os.replace(temp, target)
+    with tempfile.NamedTemporaryFile(dir=target_dir, delete=False, mode="w", encoding="utf-8") as stream:
+        temp = Path(stream.name)
+        stream.write(payload)
+    try:
+        os.replace(temp, target)
+    finally:
+        temp.unlink(missing_ok=True)
     return target
 
 
@@ -743,11 +764,33 @@ def load_reference_set(set_id: str, directory: Optional[Path] = None) -> Referen
     if not SAFE_ID_RE.fullmatch(str(set_id or "")):
         raise CsvImportError("set_id 不合法")
     target_dir = Path(directory) if directory else reference_sets_dir()
-    target = (target_dir / f"{set_id}.json").resolve()
-    if target.parent != target_dir.resolve() or not target.exists():
+    target = target_dir / f"{set_id}.json"
+    if target.is_symlink() or target.resolve().parent != target_dir.resolve() or not target.is_file():
         raise CsvImportError(f"参考集不存在：{set_id}")
     try:
-        return ReferenceSet.model_validate(json.loads(target.read_text(encoding="utf-8")))
+        result = ReferenceSet.model_validate(json.loads(target.read_text(encoding="utf-8")))
+        if (result.set_id != set_id or result.schema_version != "reference_set_v1"
+                or result.source_type != ReferenceSourceType.SNAPSHOT
+                or len(result.cases) != result.case_count or result.scoring_unit_count != result.case_count
+                or any(not SAFE_ID_RE.fullmatch(record.bundle.case_id) or record.bundle.schema_version != "ref_v1"
+                       for record in result.cases)):
+            raise CsvImportError("参考集身份不一致")
+        for record in result.cases:
+            bundle = record.bundle
+            if (bundle.source_file_sha256 != result.source_file_sha256 or bundle.mapping_version != result.mapping_version
+                    or len({table.name for table in bundle.tables}) != len(bundle.tables)
+                    or (bundle.status in {ReferenceStatus.OK, ReferenceStatus.TRUE_ZERO} and not bundle.tables)):
+                raise CsvImportError("参考集证据不一致")
+            for table in bundle.tables:
+                columns = set(table.columns)
+                if (not columns or len(columns) != len(table.columns) or not set(table.row_key) <= columns
+                        or not (table.units.keys() | table.field_scales.keys() | table.tolerances.keys()) <= columns
+                        or table.truncated or table.row_count != len(table.rows)
+                        or any(set(row) != columns for row in table.rows)
+                        or any(isinstance(value, (dict, list, bool)) or isinstance(value, float) and not math.isfinite(value)
+                               for row in table.rows for value in row.values())):
+                    raise CsvImportError("参考表结构或数值不合法")
+        return result
     except (OSError, ValueError) as exc:
         raise CsvImportError(f"参考集损坏：{set_id}") from exc
 
@@ -759,7 +802,7 @@ def list_reference_sets(directory: Optional[Path] = None) -> List[Dict[str, Any]
     out: List[Dict[str, Any]] = []
     for path in sorted(target_dir.glob("*.json")):
         try:
-            payload = ReferenceSet.model_validate(json.loads(path.read_text(encoding="utf-8")))
+            payload = load_reference_set(path.stem, target_dir)
         except (OSError, ValueError):
             continue
         out.append(payload.summary())

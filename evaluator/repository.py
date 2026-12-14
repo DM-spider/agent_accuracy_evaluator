@@ -2,6 +2,7 @@
 """SQLite 索引 + runtime/runs 大对象落盘。"""
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import sqlite3
@@ -116,6 +117,45 @@ def run_summary_payload(summary: RunSummary) -> Dict[str, Any]:
         for key in LEGACY_SUMMARY_V2_FIELDS:
             payload.pop(key, None)
     return payload
+
+
+def load_reference_evidence(case_dir: Path, detail: Dict[str, Any]) -> None:
+    """详情与指标使用同一份已核验的证据。损坏时仅覆盖读视图，保留原档。"""
+    result = detail.get("result") or {}
+    if result.get("reference_source") not in {"snapshot", "cli"}:
+        return
+    digests = (result.get("alignment") or {}).get("evidence_sha256") or {}
+    if result.get("not_scored_reason") == "NOT_SENT_SESSION_BLOCKED":
+        return
+    expected = ["reference_bundle"]
+    if result.get("not_scored_reason") == "AGENT_FAIL" and (case_dir / "agent_answer.json").exists():
+        expected.append("agent_answer")
+    if result.get("status") != "NOT_SCORED":
+        expected.extend(["alignment_summary", "hybrid_evaluation", "agent_answer"])
+    try:
+        for key in expected:
+            raw = (case_dir / f"{key}.json").read_bytes()
+            if digests and hashlib.sha256(raw).hexdigest() != digests.get(key):
+                raise ValueError("digest mismatch")
+            data = json.loads(raw)
+            if not isinstance(data, dict):
+                raise ValueError("invalid evidence")
+            if key == "hybrid_evaluation":
+                data.pop("raw_response", None)
+                detail["llm_evaluation"] = data
+            detail[key] = data
+        return
+    except (ValueError, OSError):
+        reason = "冻结证据缺失或损坏，请人工复核"
+    evaluation = {
+        "schema_version": "v2", "overall_verdict": "UNEVALUABLE", "display_grade": "NEEDS_REVIEW",
+        "summary": reason, "plain_explanation": reason, "needs_human_review": True,
+        "primary_issue_code": "EVIDENCE_AMBIGUOUS", "issue_codes": ["EVIDENCE_AMBIGUOUS"],
+    }
+    detail["llm_evaluation"] = detail["hybrid_evaluation"] = {"evaluation": evaluation}
+    for target in (result, detail):
+        target.update(status="REVIEW", display_grade="NEEDS_REVIEW", plain_explanation=reason,
+                      primary_failure="EVIDENCE_AMBIGUOUS")
 
 
 def _write_json_atomic(path: Path, payload: Any, *, indent: int = 2) -> None:
@@ -400,6 +440,12 @@ class Repository:
                 history_dir.mkdir(parents=True, exist_ok=True)
                 _write_json_atomic(history_dir / f"{evaluation_id}.json", previous)
             _write_json_atomic(existing, payload)
+        if reference_bundle is not None and result.status.value != "NOT_SCORED":
+            result.alignment["evidence_sha256"] = {
+                key: hashlib.sha256((case_dir / f"{key}.json").read_bytes()).hexdigest()
+                for key in ("reference_bundle", "alignment_summary", "agent_answer", "hybrid_evaluation")
+                if (case_dir / f"{key}.json").exists()
+            }
         _write_text_atomic(case_dir / "result.json", json.dumps(case_result_payload(result), ensure_ascii=False, indent=2, default=str))
 
         with self._connect() as conn:
@@ -587,6 +633,11 @@ class Repository:
                      "llm_evaluation.json", "hybrid_evaluation.json", "reference_bundle.json",
                      "alignment_summary.json", "report_evaluation.json", "dual_evaluation.json",
                      "logs.json", "process.json", "process_b.json"):
+            if detail.get("reference_source") in {"snapshot", "cli"} and name in {
+                "reference_bundle.json", "alignment_summary.json", "hybrid_evaluation.json", "llm_evaluation.json",
+                "agent_answer.json", "sql_snapshot.json",
+            }:
+                continue
             path = case_dir / name
             key = name.replace(".json", "")
             if path.exists():
@@ -599,6 +650,7 @@ class Repository:
                 if name == "hybrid_evaluation.json" and "llm_evaluation" not in detail:
                     # 兼容既有详情/导出读取入口；schema_version=v2 由前端识别。
                     detail["llm_evaluation"] = payload
+        load_reference_evidence(case_dir, detail)
         with self._connect() as conn:
             note = conn.execute(
                 "SELECT * FROM review_notes WHERE run_id=? AND case_id=?",

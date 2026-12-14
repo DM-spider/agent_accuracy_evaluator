@@ -26,6 +26,8 @@ from evaluator.agent_client import client_from_settings
 from evaluator.contract_loader import load_contracts
 from evaluator.csv_snapshot_importer import (
     CsvImportError,
+    MAX_CSV_BYTES as MAX_REFERENCE_CSV_BYTES,
+    SAFE_ID_RE,
     import_usage_csv,
     list_reference_sets,
     load_reference_set,
@@ -102,6 +104,9 @@ def _run_contracts(st: Dict[str, Any], run_id: str) -> Dict[str, Any]:
             return {item["case_id"]: CaseContract.model_validate(item) for item in payload}
         except (OSError, ValueError, KeyError):
             pass
+    run = st["repo"].get_run(run_id) or {}
+    if (run.get("summary") or {}).get("reference_source") in {"snapshot", "cli"}:
+        return {}
     return _contracts_by_id(st)
 
 
@@ -506,7 +511,7 @@ class ImportReferenceCsvBody(BaseModel):
     name: str = ""
 
 
-MAX_REFERENCE_CSV_BYTES = 20 * 1024 * 1024
+
 
 
 @router.get("/api/reference-sets")
@@ -546,13 +551,13 @@ def import_reference_csv(body: ImportReferenceCsvBody) -> Dict[str, Any]:
     if not payload:
         _error("empty_csv", "CSV 内容为空")
     if len(payload) > MAX_REFERENCE_CSV_BYTES * 2:
-        _error("csv_too_large", "CSV 文件超过 20 MB 上限", 413)
+        _error("csv_too_large", "CSV 文件超过 2 MB 上限", 413)
     try:
         raw = base64.b64decode(payload, validate=True)
     except (binascii.Error, ValueError):
         _error("invalid_csv_encoding", "CSV 内容不是有效的 base64")
     if len(raw) > MAX_REFERENCE_CSV_BYTES:
-        _error("csv_too_large", "CSV 文件超过 20 MB 上限", 413)
+        _error("csv_too_large", "CSV 文件超过 2 MB 上限", 413)
     try:
         reference_set, path = import_usage_csv(
             raw,
@@ -614,15 +619,15 @@ def create_run(body: CreateRunBody, request: Request = None) -> Dict[str, Any]:
         _error("invalid_run_mode", f"不支持的评测模式：{body.run_mode}")
     dual_run = raw_mode == "dual_agent"
     report_run = body.report_case_ids is not None or raw_mode == "report"
-    raw_source = str(body.reference_source or "sql").strip().lower()
+    raw_source = body.reference_source.strip().lower()
     if raw_source not in {"sql", "snapshot", "cli"}:
         _error("invalid_reference_source", f"不支持的参考基准来源：{body.reference_source}")
     if (dual_run or report_run) and raw_source != "sql":
         _error(
             "mixed_reference_source",
-            "双智能体对比与报告评测只能使用 SQL 基准，请单独创建数据接口基准批次",
+            "双智能体对比与报告评测不使用数据接口基准，请单独创建基准批次",
         )
-    if raw_source == "sql" and body.reference_set_id:
+    if raw_source != "snapshot" and body.reference_set_id:
         _error("mixed_reference_source", "参考集只能用于 snapshot 数据接口基准批次")
     if dual_run and body.report_case_ids is not None:
         _error("mixed_dual_report_run", "双智能体对比模式不支持与报告评测题混用")
@@ -662,6 +667,8 @@ def create_run(body: CreateRunBody, request: Request = None) -> Dict[str, Any]:
         _error("invalid_adhoc_questions", str(exc))
     reference_set = None
     if raw_source != "sql":
+        if body.case_ids == []:
+            _error("invalid_case_ids", "指定题号不能为空，省略该字段可选择全部可评题")
         if adhoc is not None:
             _error("mixed_reference_source", "数据接口基准批次不支持临时题，请改用冻结参考集中的题目")
         if body.case_ids is not None and body.report_case_ids is not None:
@@ -675,32 +682,37 @@ def create_run(body: CreateRunBody, request: Request = None) -> Dict[str, Any]:
         except CsvImportError as exc:
             _error("invalid_reference_set", str(exc))
         reference_contracts = []
+        seen_ids = set()
         for record in reference_set.cases:
             try:
                 contract = CaseContract.model_validate(record.contract)
             except Exception:
                 _error("invalid_reference_set", f"参考集题目损坏：{set_id}")
-            if contract.reference_spec is None or contract.reference_spec.provider != "snapshot":
-                contract = contract.model_copy(
-                    update={
-                        "reference_spec": (
-                            contract.reference_spec.model_copy(update={"provider": "snapshot", "reviewed": True})
-                            if contract.reference_spec is not None
-                            else None
-                        )
-                    }
-                )
+            spec = contract.reference_spec
+            if (not spec or spec.provider != "snapshot" or not spec.reviewed
+                    or contract.report_spec or contract.sql_template or contract.sql_source
+                    or contract.case_id.casefold() in seen_ids
+                    or record.bundle.case_id != contract.case_id
+                    or spec.snapshot_case_id != record.bundle.source_case_no
+                    or record.bundle.source_type.value != "snapshot"
+                    or record.bundle.reference_set_id != set_id):
+                _error("invalid_reference_set", "参考集题号、来源或审核状态不一致")
+            seen_ids.add(contract.case_id.casefold())
             reference_contracts.append(contract)
         if not reference_contracts:
             _error("invalid_reference_set", f"参考集没有可评测题目：{set_id}")
         run_contracts = reference_contracts
     elif raw_source == "cli":
         cli_cfg = settings.get("reference_cli") or {}
-        if not bool(cli_cfg.get("enabled")):
+        if cli_cfg.get("enabled") is not True:
             _error("reference_cli_disabled", "CLI 参考基准未启用，请先在设置中启用审核过的只读取数计划")
         run_contracts = st["contracts"]
     else:
         run_contracts = report_contracts or adhoc or st["contracts"]
+    if raw_source == "sql" and not (report_run or dual_run):
+        run_contracts = [c for c in run_contracts if not c.reference_spec or c.reference_spec.provider in {"auto", "sql"}]
+        if not run_contracts or (body.case_ids and not adhoc and set(body.case_ids) - {c.case_id for c in run_contracts}):
+            _error("invalid_case_ids", "SQL 批次只能选择 SQL 题目")
     llm_evaluator = LlmEvaluator(settings.get("evaluator_llm") or {})
     ctx = build_run_context(
         datetime.now(timezone.utc),
@@ -754,6 +766,8 @@ def create_run(body: CreateRunBody, request: Request = None) -> Dict[str, Any]:
             case_ids = [c.case_id for c in run_contracts if c.case_id in reviewed]
         if not case_ids:
             _error("reference_cli_plan_missing", "没有已审核且包含只读取数计划的 CLI 题目")
+        if any(not SAFE_ID_RE.fullmatch(case_id) for case_id in case_ids):
+            _error("invalid_case_ids", "CLI 题号不符合安全标识规范")
         invalid = [cid for cid in case_ids if cid not in reviewed]
         if invalid:
             _error(
@@ -763,8 +777,15 @@ def create_run(body: CreateRunBody, request: Request = None) -> Dict[str, Any]:
     elif dual_run and not case_ids:
         case_ids = [c.case_id for c in st["contracts"] if not is_adhoc_case(c.case_id)][:10]
 
-    password = db_password(settings)
+    if raw_source == "cli":
+        try:
+            for contract in run_contracts:
+                if contract.case_id in case_ids:
+                    reference_provider.validate_plan(contract.reference_spec, contract)
+        except ReferenceProviderError as exc:
+            _error("invalid_reference_cli_plan", str(exc))
     needs_sql_reference = raw_source == "sql" and not report_run and not dual_run
+    password = db_password(settings) if needs_sql_reference else None
     if needs_sql_reference and (not password or not (settings.get("database") or {}).get("user")):
         _error("database_not_configured", "实时测评需要配置数据库账号与密码，不会使用历史黄金结果代替")
 
@@ -859,7 +880,7 @@ def create_run(body: CreateRunBody, request: Request = None) -> Dict[str, Any]:
             _error("platform_not_configured", "请先准备测评会话")
         if not case_ids:
             case_ids = [
-                c.case_id for c in st["contracts"]
+                c.case_id for c in run_contracts
                 if c.numeric_evaluable and c.realtime_ready and not is_adhoc_case(c.case_id)
             ][:10]
     elif not getattr(client, "url", None):

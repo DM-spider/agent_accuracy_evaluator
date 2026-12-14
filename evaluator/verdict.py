@@ -38,6 +38,7 @@ ISSUE_LABELS = {
     "LLM_INPUT_TOO_LARGE": "证据超出上限",
     "LLM_OUTPUT_TRUNCATED": "评估输出截断",
     "REFERENCE_FETCH_FAILED": "基准取数失败",
+    "FOLLOWUP_UNSUPPORTED": "不支持同一会话追问",
     "AGENT_FAIL": "智能体回答未完成",
     "NOT_SENT_SESSION_BLOCKED": "会话阻塞未发送",
     "CONFLICT_UNDECLARED": "口径冲突未并列",

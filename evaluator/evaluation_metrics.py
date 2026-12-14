@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 from collections import Counter
 from pathlib import Path
+from evaluator.repository import load_reference_evidence
 from evaluator.dual_evaluation import (
     DUAL_A_WIN,
     DUAL_B_WIN,
@@ -54,6 +55,10 @@ def _contracts_for_run(repo, run_id, contracts):
 def _case_detail(repo, run_id, case):
     detail = dict(case)
     case_dir = Path(repo.runs_dir) / run_id / "cases" / case["case_id"]
+    if case.get("reference_source") in {"snapshot", "cli"}:
+        detail["result"] = json.loads((case_dir / "result.json").read_text(encoding="utf-8"))
+        load_reference_evidence(case_dir, detail)
+        return detail
     for name in ("agent_answer.json", "agent_b_answer.json", "llm_evaluation.json",
                  "hybrid_evaluation.json", "report_evaluation.json", "dual_evaluation.json",
                  "reference_bundle.json", "alignment_summary.json", "result.json"):

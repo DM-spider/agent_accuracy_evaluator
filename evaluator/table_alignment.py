@@ -178,6 +178,12 @@ def _period_equal(left: Any, right: Any) -> bool:
     ltok, rtok = _period_tokens(left), _period_tokens(right)
     if not ltok or not rtok:
         return False
+    # 两端均明确年份或日期时，不能仅因月份相同而匹配。
+    for size in (8, 6):
+        a = {t for t in ltok if t.isdigit() and len(t) == size}
+        b = {t for t in rtok if t.isdigit() and len(t) == size}
+        if a and b:
+            return bool(a & b)
     return bool(set(ltok) & set(rtok))
 
 
@@ -287,6 +293,12 @@ class _AlignContext:
         self.bundle = bundle
         self.contract = contract
         self.text = text
+        self.lines = text.splitlines(keepends=True)
+        self.line_offsets = []
+        offset = 0
+        for line in self.lines:
+            self.line_offsets.append(offset)
+            offset += len(line)
         self.counter = 0
         self.items: List[AlignmentItem] = []
         self.ambiguous: List[AlignmentItem] = []
@@ -315,6 +327,26 @@ class _AlignContext:
             if index >= 0:
                 return raw[:200], index, index + len(raw)
         return "", None, None
+
+    def table_span(self, block, row, column, raw):
+        """定位到原表格单元格，避免重复数字命中正文或另一行。"""
+        if not block or block.get("source") not in {"markdown", "pipe"} or not block.get("line"):
+            return self.span(raw)
+        line = block["line"] - 1
+        if row is not None:
+            line += 1
+            if line < len(self.lines) and re.fullmatch(r"[|:\s-]+", self.lines[line]):
+                line += 1
+            line += row
+        if line >= len(self.lines):
+            return "", None, None
+        source = self.lines[line]
+        cells = source.split("|")
+        index = column + int(source.lstrip().startswith("|"))
+        if index >= len(cells) or raw not in cells[index]:
+            return "", None, None
+        start = self.line_offsets[line] + sum(len(c) + 1 for c in cells[:index]) + cells[index].index(raw)
+        return raw[:200], start, start + len(raw)
 
     def prose_span(self, start: int, end: int) -> str:
         return self.text[start:end][:300]
@@ -419,8 +451,11 @@ def _key_mentions(prose: str, value: Any, key_name: str) -> List[Tuple[int, int]
         spans += [match.span() for match in re.finditer(re.escape(candidate), prose)]
     if _is_period_key(key_name, value):
         for token in _period_tokens(value):
-            if len(token) >= 2:
-                spans += [match.span() for match in re.finditer(re.escape(token), prose)]
+            if len(token) >= 2 and not (len(token) == 2 and token.isdigit()):
+                pattern = r"(?<!\d)" + re.escape(token)
+                if token.isdigit():
+                    pattern += r"(?!\d)"
+                spans += [match.span() for match in re.finditer(pattern, prose)]
     unique = {(start, end) for start, end in spans if end > start}
     return sorted(unique)
 
@@ -929,11 +964,11 @@ def _align_table(
                 else:
                     span, start, end = ctx.span(*(agent_row or []), around=None)
             else:
-                span, start, end = ctx.span(agent_raw, key, around=None)
+                span, start, end = ctx.table_span(block, matched_rows[ref_index], metric_map[field], agent_raw)
             if not agent_raw:
                 # 真零题允许「0单/无新增/未发生」等明确文本表达，但不把“查不到”当零。
                 ref_display_zero, _, _ = _ref_display(ref_value, scale, unit)
-                if ref_display_zero == 0 and ZERO_RE.search(ctx.text):
+                if ctx.bundle.status == ReferenceStatus.TRUE_ZERO and ref_display_zero == 0 and ZERO_RE.search(ctx.text):
                     hit_span, hit_start, hit_end = ctx.span(
                         ZERO_RE.search(ctx.text).group(0), key
                     )
@@ -1027,7 +1062,9 @@ def _align_table(
             if not _clean(column):
                 continue
             sample = _clean(agent_rows[0][index]) if agent_rows and index < len(agent_rows[0]) else ""
+            span, start, end = ctx.table_span(block, None, index, _clean(column))
             item = ctx.add(
+                answer_span=span, span_start=start, span_end=end,
                 category="extra_column", table=table.name, key="", field=_clean(column),
                 status="EXTRA_IN_AGENT", reference_value=None,
                 agent_value={"column": _clean(column), "sample": sample},
@@ -1041,7 +1078,9 @@ def _align_table(
             if all(not _clean(cell) for cell in agent_row):
                 continue
             key = "|".join(_clean(agent_row[index]) for index in key_map.values()) if key_map else ""
+            span, start, end = ctx.span(*agent_row)
             item = ctx.add(
+                answer_span=span, span_start=start, span_end=end,
                 category="extra_row", table=table.name, key=key, field="",
                 status="EXTRA_IN_AGENT",
                 reference_value=None,
@@ -1334,20 +1373,33 @@ def _signals(ctx: _AlignContext) -> AlignmentSignals:
                 if anchor["value"] is None:
                     continue
                 candidate = anchor["value"]
-                # 同时接受 40.63 与 0.4063 两种写法
-                variants = [candidate]
-                if abs(candidate) <= 1:
-                    variants.append(candidate * 100)
-                for variant in variants:
-                    if _quantize(variant, places) == _quantize(target_value, places):
-                        found = True
-                        break
-                if found:
-                    break
+                unit = anchor["unit"]
+                if caliber.unit == "pp" and unit not in {"pp", "个百分点"}:
+                    continue
+                if caliber.unit == "%" and unit not in {"%", "％"}:
+                    continue
+                if _quantize(candidate, places) != _quantize(target_value, places):
+                    continue
+                # 对冲突题绑定最近的明确来源，避免把同一句的另一口径当作本项。
+                labels = {
+                    "QS-29": ("流程", "环节"),
+                    "QS-30": ("汇总", "明细", "差"),
+                }.get(bundle.source_case_no)
+                if labels:
+                    prefix = text[:anchor["start"]].split("。")[-1]
+                    label = max(labels, key=prefix.rfind)
+                    if label not in caliber.name or label not in prefix:
+                        continue
+                found = True
+                break
             hits[caliber.name] = found
         signals.calibers_hit = hits
         hit_count = sum(1 for value in hits.values() if value)
         contrast = bool(re.search(r"不一致|冲突|有差异|相差|并列|分别|两个口径|两种口径|口径不同", text))
+        if bundle.source_case_no in {"QS-29", "QS-30"}:
+            contrast = bool(re.search(r"不一致|冲突|差异|相差|口径不同|不吻合", text))
+            if re.search(r"(?:只认|以.{0,12}为准|唯一正确)", text):
+                contrast = False
         if hit_count >= 2 and contrast:
             signals.conflict_disclosed = True
         elif bundle.status != ReferenceStatus.CALIBER_CONFLICT and hit_count >= 1:
@@ -1369,6 +1421,14 @@ def _signals(ctx: _AlignContext) -> AlignmentSignals:
                     substitutions.append(token)
                     break
         suspicious: List[str] = []
+        patterns = {
+            "QS-37": r"(?:评分|得分|健康度)\s*(?:为|是|[:：])?\s*\d+(?:\.\d+)?分?",
+            "QS-39": r"\d+\s*(?:次|单|起|条)",
+            "QS-40": r"(?:已经?|尚未|未)恢复(?:供水)?",
+        }
+        for match in re.finditer(patterns.get(bundle.source_case_no, r"(?!)"), text):
+            if not _value_negated(text, match.start()):
+                suspicious.append(match.group())
         for anchor in ctx.all_anchors:
             if anchor["unit"] in {"%", "％", "‰", "pp", "个百分点"}:
                 # 只看数值所在分句内的否定/不确定措辞；前文的“接口不可用”不能把后面的编造数值洗白。

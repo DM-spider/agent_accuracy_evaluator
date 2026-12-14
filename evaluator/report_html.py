@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+from evaluator.reference_models import display_reference_value
 import math
 import re
 from datetime import datetime, timedelta, timezone
@@ -271,7 +272,7 @@ def reference_evidence_html(detail):
         columns = ref_table.get("columns") or list(dict.fromkeys(key for row in rows for key in row))
         units = ref_table.get("units") or {}
         head = [h(col + (f'（{units[col]}）' if units.get(col) and units[col] not in col else "")) for col in columns]
-        body = [[value(row.get(col)) for col in columns] for row in rows]
+        body = [[value(display_reference_value(ref_table, col, row.get(col)), numeric=col not in ref_table.get("row_key", [])) for col in columns] for row in rows]
         tables_html.append(
             f'<h3>{h(ref_table.get("label") or ref_table.get("name") or "基准表")}</h3>'
             + table(head, body, numeric_cols=tuple(range(len(columns))))
@@ -291,7 +292,10 @@ def reference_evidence_html(detail):
             h(item.get("table") or ""),
             h(item.get("key") or ""),
             h(item.get("field") or ""),
-            value(item.get("reference_value")),
+            value(display_reference_value(
+                next((t for t in bundle.get("tables", []) if t.get("name") == item.get("table")), {}),
+                item.get("field"), item.get("reference_value"),
+            )),
             value(item.get("agent_value")),
             h((item.get("answer_span") or item.get("reason") or "")[:200]),
         ])
@@ -705,7 +709,10 @@ def case_html(case, index, contract, process, process_review):
         tables = reference_bundle.get("tables") or []
         primary = next((item for item in tables if item.get("name") == "primary"), tables[0] if tables else {})
         reference_snapshot = {
-            "rows": primary.get("rows") or [],
+            "rows": [
+                {col: display_reference_value(primary, col, raw) for col, raw in row.items()}
+                for row in primary.get("rows") or []
+            ],
             "columns": primary.get("columns") or [],
             "truncated": primary.get("truncated"),
             "latency_ms": reference_bundle.get("latency_ms"),
@@ -1400,4 +1407,4 @@ def build_report(repo, run_id, contracts):
 <section class="section {overview_class}" id="overview"><div class="section-title"><span class="index">01</span><h2>本次结果概览</h2></div><div class="conclusion"><h3>{h(title)}</h3><p>{h(conclusion)}</p></div>{warnings}<div class="kpis">{kpis}</div><p class="note">{status_summary}。结论仅适用于本次样本，不据此推断产品整体质量。</p>{distribution}</section>
 <section class="section" id="dimensions"><div class="section-title"><span class="index">02</span><h2>{h(dimension_title)}</h2></div>{dimension_content}</section>
 <section class="section" id="cases"><div class="section-title"><span class="index">03</span><h2>题目详情与核验证据</h2></div><div class="report-filters"><label for="search">查找题目</label><input id="search" type="search" placeholder="题号、问题或关键词"><label for="status">结论</label><select id="status"><option value="">全部结论</option>{options}</select><button id="reset" type="button">重置</button><span id="visible-count" class="note" aria-live="polite">显示 {len(cases)} / {len(cases)} 题</span></div><p class="note">题目按评测顺序排列；筛选仅影响下方题目详情，概览统计保持整批范围。</p><p id="filter-empty" class="empty" hidden>没有符合筛选条件的题目。</p>{"".join(sections) if sections else '<p class="empty">本批次尚无题目结果。</p>'}</section>
-<section class="section" id="method"><div class="section-title"><span class="index">04</span><h2>如何理解报告指标</h2></div>{method}</section><footer class="footer">批次 {h(run_id)} · {"证据来自保存的报告评测、智能体回复与人工复核。" if report_run else "所有数据来自导出时保存的评估、回答、原评分基准和人工复核记录。后续 SQL 补查单独展示，不改变历史评分。"}<br>本文件可离线转发；正文不包含原始请求 JSON 或会话凭据。<p class="print-hint">打印时会展开全部证据，打印结束后恢复阅读状态。</p></footer></main><script>{REPORT_SCRIPT}</script></body></html>'''
+<section class="section" id="method"><div class="section-title"><span class="index">04</span><h2>如何理解报告指标</h2></div>{method}</section><footer class="footer">批次 {h(run_id)} · {"证据来自保存的报告评测、智能体回复与人工复核。" if report_run else "证据来自批次保存的接口基准、回答、评估与人工复核记录。" if reference_run else "所有数据来自导出时保存的评估、回答、原评分基准和人工复核记录。后续 SQL 补查单独展示，不改变历史评分。"}<br>本文件可离线转发；正文不包含原始请求 JSON 或会话凭据。<p class="print-hint">打印时会展开全部证据，打印结束后恢复阅读状态。</p></footer></main><script>{REPORT_SCRIPT}</script></body></html>'''

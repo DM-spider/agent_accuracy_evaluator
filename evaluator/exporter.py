@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from evaluator.reference_models import display_reference_value
 from pathlib import Path
 
 from openpyxl import Workbook
@@ -49,13 +50,25 @@ def _difference_rows(detail: dict) -> list:
         if key not in merged:
             merged[key] = {}
             order.append(key)
-        merged[key].update({k: v for k, v in payload.items() if v is not None})
+        for field, value in payload.items():
+            if value is not None and (merged[key].get(field) in (None, "", {}) or field in {"impact", "necessity"}):
+                merged[key][field] = value
 
     for diff in evaluation.get("differences") or []:
         item_id = str(diff.get("item_id") or diff.get("id") or "")
         _merge(item_id, _difference_view(diff))
     for item_id, judgment in judgments.items():
         _merge(item_id, _difference_view(judgment, item_id=item_id))
+    tables = {table.get("name", "primary"): table for table in (detail.get("reference_bundle") or {}).get("tables", [])}
+    for item in (detail.get("alignment_summary") or {}).get("items", []):
+        row = merged.get(item.get("item_id"))
+        if row is None:
+            continue
+        field = item.get("field")
+        table = tables.get(item.get("table"), {})
+        row["coordinates"] = {"table": item.get("table"), "key": item.get("key"), "field": field}
+        row["reference_value"] = display_reference_value(table, field, item.get("reference_value"))
+        row["metric"] = field or row.get("metric")
     rows = [merged[key] for key in order]
     if not rows and result.get("comparison_items"):
         rows = [
@@ -244,11 +257,12 @@ def export_xlsx(repo: Repository, run_id: str, dest: Path) -> Path:
             detail = repo.load_case_detail(run_id, item["case_id"]) or {}
             bundle = detail.get("reference_bundle") or {}
             alignment = detail.get("alignment_summary") or {}
-            units_by_table = {
-                table.get("name") or "primary": table.get("units") or {}
+            tables_by_name = {
+                table.get("name") or "primary": table
                 for table in (bundle.get("tables") or [])
             }
             for aligned in alignment.get("items") or []:
+                ref_table = tables_by_name.get(aligned.get("table"), {})
                 _append_safe(evidence_ws, [
                     item["case_id"],
                     bundle.get("source_type") or summary.get("reference_source"),
@@ -258,8 +272,8 @@ def export_xlsx(repo: Repository, run_id: str, dest: Path) -> Path:
                     aligned.get("table"),
                     aligned.get("key"),
                     aligned.get("field"),
-                    aligned.get("reference_value"),
-                    (units_by_table.get(aligned.get("table")) or {}).get(aligned.get("field") or ""),
+                    display_reference_value(ref_table, aligned.get("field"), aligned.get("reference_value")),
+                    (ref_table.get("units") or {}).get(aligned.get("field") or ""),
                     aligned.get("status"),
                     aligned.get("match_confidence"),
                     (aligned.get("answer_span") or "")[:200],
@@ -329,7 +343,7 @@ EXCEL_MAX_CELL_CHARS = 32767
 def _sanitize_excel_text(text: str) -> str:
     cleaned = ILLEGAL_CHARACTERS_RE.sub("", text)
     # 防止 CSV/Excel 公式注入：用户或智能体文本一旦以公式引导符开头，按文本写入。
-    if cleaned.startswith(("=", "+", "-", "@", "\t", "\r")):
+    if cleaned.lstrip().startswith(("=", "+", "-", "@")) or cleaned.startswith(("\t", "\r")):
         cleaned = "'" + cleaned
     if len(cleaned) > EXCEL_MAX_CELL_CHARS:
         cleaned = cleaned[: EXCEL_MAX_CELL_CHARS - 7] + "...(截断)"

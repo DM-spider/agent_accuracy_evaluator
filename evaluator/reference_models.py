@@ -108,6 +108,7 @@ class ReferenceBundle(BaseModel):
     mapping_version: str = ""
     source_file_sha256: str = ""
     source_line: int = 0
+    source_question: str = ""
     caliber_state: CaliberState = CaliberState.CONFIRMED
     review_required: List[str] = Field(default_factory=list)
 
@@ -200,12 +201,8 @@ class ReferenceSet(BaseModel):
             "mapping_version": self.mapping_version,
             "cases": [
                 {
-                    "contract": record.contract.get("case_id"),
-                    "question": record.contract.get("question"),
-                    "status": record.bundle.status.value,
-                    "expected": record.bundle.expected_summary,
-                    "tables": [table.model_dump(mode="json") for table in record.bundle.tables],
-                    "calibers": [item.model_dump(mode="json") for item in record.bundle.calibers],
+                    "contract": record.contract,
+                    "bundle": record.bundle.model_dump(mode="json", exclude={"captured_at", "reference_set_digest"}),
                 }
                 for record in self.cases
             ],
@@ -388,3 +385,15 @@ class HybridEvaluationArtifact(BaseModel):
     raw_response: Optional[str] = None
     reference_source: str = ""
     reference_status: str = ""
+
+def display_reference_value(table: Dict[str, Any], column: str, raw: Any) -> Any:
+    """把存档中的原始比值按展示单位换算，保留原始精度。"""
+    from decimal import Decimal, InvalidOperation
+
+    if raw is None or (table.get("field_scales") or {}).get(column) != "ratio01":
+        return raw
+    try:
+        percent = format(Decimal(str(raw)) * 100, "f")
+        return percent.rstrip("0").rstrip(".") if "." in percent else percent
+    except InvalidOperation:
+        return raw

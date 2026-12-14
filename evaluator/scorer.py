@@ -135,7 +135,7 @@ def result_from_hybrid_evaluation(
         question=contract.question,
         scene_big=contract.scene_big,
         result_type=contract.result_type,
-        numeric_evaluable=True,
+        numeric_evaluable=contract.numeric_evaluable,
         status=status,
         primary_failure=evaluation.primary_issue_code,
         error_types=list(dict.fromkeys(evaluation.issue_codes)),

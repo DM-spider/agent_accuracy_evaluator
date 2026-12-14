@@ -126,6 +126,7 @@ def safe_time_hints(item: dict) -> list:
 
 class StreamAgentClient:
     sequential = True
+    supports_followups = True
 
     @classmethod
     def from_options(cls, options, **request):

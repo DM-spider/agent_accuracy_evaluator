@@ -72,7 +72,7 @@ executable = ""
 working_dir = ""
 timeout_seconds = 60
 retries = 0
-max_pages = 200
+max_pages = 300
 # 只读命令白名单，例如 ["metrics.query", "metrics.detail"]。
 allowed_commands = []
 forbidden_commands = []

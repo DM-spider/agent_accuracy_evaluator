@@ -507,7 +507,7 @@ pre { white-space: pre-wrap; overflow-wrap: anywhere; }
 .llm-dim-status.MISMATCH { color: var(--stamp-fail); }
 .llm-dim-status.UNKNOWN, .llm-dim-status.NA { color: var(--muted); font-weight: 400; }
 .llm-dim-badge { grid-column: 1 / -1; font-size: 11px; color: var(--copper); }
-.llm-dim-note { margin: 0 0 16px; padding: 8px 12px; background: #f7faf9; border-left: 3px solid var(--line); font-size: 12px; color: var(--muted); line-height: 1.75; }
+.llm-dim-note { white-space: pre-wrap; overflow-wrap: anywhere; margin: 0 0 16px; padding: 8px 12px; background: #f7faf9; border-left: 3px solid var(--line); font-size: 12px; color: var(--muted); line-height: 1.75; }
 .llm-dim-note.status-MATCH { border-left-color: var(--stamp-pass); }
 .llm-dim-note.status-PARTIAL { border-left-color: var(--stamp-partial); }
 .llm-dim-note.status-MISMATCH { border-left-color: var(--stamp-fail); }

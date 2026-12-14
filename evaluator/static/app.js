@@ -100,6 +100,7 @@ const issueTypeLabels = {
   CALIBER_MISMATCH: "口径不一致", CONTRADICTORY_TEXT: "回答自相矛盾", INSUFFICIENT_EVIDENCE: "证据不足",
   LLM_CALL_FAILED: "评估调用失败", LLM_RESPONSE_INVALID: "评估返回非法", LLM_INPUT_TOO_LARGE: "证据超出上限",
   LLM_OUTPUT_TRUNCATED: "评估输出截断", REFERENCE_FETCH_FAILED: "基准取数失败", AGENT_FAIL: "智能体回答未完成",
+  FOLLOWUP_UNSUPPORTED: "不支持同一会话追问",
   NOT_SENT_SESSION_BLOCKED: "会话阻塞未发送", CONFLICT_UNDECLARED: "口径冲突未并列",
   FABRICATED_DATA: "编造或冒充数据", MISSING_DISCLOSURE: "缺少必要披露",
   ZERO_VS_MISSING_CONFUSED: "真实零值与缺数混淆", CLOSURE_NOT_VERIFIED: "分组加和不闭合",
@@ -343,6 +344,12 @@ function comparisonDelta(item) {
   return {delta: Number.isFinite(delta) ? delta : null, ratio: sql === 0 || !Number.isFinite(delta / Math.abs(sql)) ? null : delta / Math.abs(sql)};
 }
 
+function displayReferenceValue(table, column, raw) {
+  if (table?.row_key?.includes(column)) return String(raw ?? "—");
+  const value = comparisonNumber(raw);
+  return comparisonValue(table?.field_scales?.[column] === "ratio01" && value !== null ? value * 100 : raw);
+}
+
 function renderReferenceBundleHtml(detail) {
   const bundle = detail.reference_bundle || {};
   const alignment = detail.alignment_summary || {};
@@ -356,11 +363,11 @@ function renderReferenceBundleHtml(detail) {
     const columns = refTable.columns || [...new Set(rows.flatMap(row => Object.keys(row)))];
     const units = refTable.units || {};
     const head = `<thead><tr>${columns.map(column => `<th>${escapeHtml(column + (units[column] ? `（${units[column]}）` : ""))}</th>`).join("")}</tr></thead>`;
-    const body = `<tbody>${rows.map(row => `<tr>${columns.map(column => `<td>${escapeHtml(comparisonValue(row[column]))}</td>`).join("")}</tr>`).join("")}</tbody>`;
+    const body = `<tbody>${rows.map(row => `<tr>${columns.map(column => `<td>${escapeHtml(displayReferenceValue(refTable, column, row[column]))}</td>`).join("")}</tr>`).join("")}</tbody>`;
     return `<h4>${escapeHtml(refTable.label || refTable.name || "基准表")}</h4><div class="llm-table-scroll"><table>${head}${body}</table></div>`;
   }).join("");
   const alignedRows = (alignment.items || []).filter(item => item.status !== "HIT").map(item =>
-    `<tr><td>${escapeHtml(alignmentStatusLabels[item.status] || item.status)}</td><td>${escapeHtml(item.table || "")}</td><td>${escapeHtml(item.key || "")}</td><td>${escapeHtml(item.field || "")}</td><td>${escapeHtml(comparisonValue(item.reference_value))}</td><td>${escapeHtml(comparisonValue(item.agent_value))}</td><td>${escapeHtml((item.answer_span || item.reason || "").slice(0, 200))}</td></tr>`
+    `<tr><td>${escapeHtml(alignmentStatusLabels[item.status] || item.status)}</td><td>${escapeHtml(item.table || "")}</td><td>${escapeHtml(item.key || "")}</td><td>${escapeHtml(item.field || "")}</td><td>${escapeHtml(displayReferenceValue(bundle.tables?.find(t => t.name === item.table), item.field, item.reference_value))}</td><td>${escapeHtml(comparisonValue(item.agent_value))}</td><td>${escapeHtml((item.answer_span || item.reason || "").slice(0, 200))}</td></tr>`
   ).join("");
   return `${notes.join("")}
     <p class="kicker">来源 ${escapeHtml(bundle.source_type || "")} · 参考集 ${escapeHtml(bundle.reference_set_id || "未记录")} · 状态 ${escapeHtml(referenceStatusLabel(bundle.status))} · 口径 ${escapeHtml(caliberStateLabels[bundle.caliber_state] || bundle.caliber_state || "")} · 耗时 ${escapeHtml(duration(bundle.latency_ms))}</p>
@@ -406,7 +413,7 @@ function renderLlmDiff(evaluation, judgment) {
     const dimension = dimensions[key] || {};
     const status = dimension.status || "UNKNOWN";
     const count = items.filter(item => differenceDimension(item.type) === key).length;
-    return `<button type="button" class="llm-dim-cell status-${escapeHtml(status)}" data-diff-dimension="${key}" data-status="${escapeHtml(status)}" data-reason="${escapeHtml(dimension.reason || "未记录核验说明")}" aria-pressed="false"><span class="llm-dim-name">${escapeHtml(label)}</span><span class="llm-dim-status ${escapeHtml(status)}">${escapeHtml(dimensionStatusLabels[status] || status)}</span>${count ? `<span class="llm-dim-badge">${count} 项差异</span>` : ""}</button>`;
+    return `<button type="button" class="llm-dim-cell llm-dim status-${escapeHtml(status)}" data-diff-dimension="${key}" data-status="${escapeHtml(status)}" data-reason="${escapeHtml(dimension.reason || "未记录核验说明")}" aria-pressed="false"><span class="llm-dim-name">${escapeHtml(label)}</span><span class="llm-dim-status ${escapeHtml(status)}">${escapeHtml(dimensionStatusLabels[status] || status)}</span>${count ? `<span class="llm-dim-badge">${count} 项差异</span>` : ""}</button>`;
   }).join("");
   const differences = items.map(item => {
     const coordinate = Object.entries(item.coordinate || {}).map(([key, value]) => `${key}：${value}`).join(" · ") || "—";
@@ -426,7 +433,7 @@ function renderLlmDiff(evaluation, judgment) {
       ${overridden ? `<p class="llm-meta">已人工调整结论；以下维度和差异保留自动评估记录。</p>` : ""}
     </section>
     <h3 class="llm-section-title">检查维度</h3><div class="llm-dim-strip">${dimensionRows}</div>
-    <p class="llm-dim-note" data-dim-note hidden></p>
+    <p class="llm-dim-note llm-dim-reason" data-dim-note hidden></p>
     <section class="llm-detail-section"><div class="llm-detail-heading"><h3 class="llm-section-title">差异明细 <span data-diff-count>${items.length} 项</span></h3><button type="button" class="btn ghost" data-diff-reset>查看全部</button><label>排序 <select data-diff-sort><option value="original">原始顺序</option><option value="ratio">差异率从高到低</option></select></label></div>
     <p class="llm-detail-note" data-diff-note>差值 = 标准化回答值 − 标准化基准值；差异率 = 差值 / 基准值绝对值。未完成标准化或基准为零时，相关结果显示“—”。</p>
     ${differences.length
@@ -458,7 +465,7 @@ function bindLlmDiff(panel) {
     if (dimNote) {
       dimNote.hidden = !activeCell;
       dimNote.textContent = activeCell ? `${dimensionLabels[key]}：${activeCell.dataset.reason || "未记录核验说明"}` : "";
-      dimNote.className = "llm-dim-note" + (activeCell ? ` status-${status}` : "");
+      dimNote.className = "llm-dim-note llm-dim-reason" + (activeCell ? ` status-${status}` : "");
     }
     if (tableWrap) tableWrap.hidden = visible === 0;
     diffNote.hidden = visible === 0;
@@ -1779,14 +1786,18 @@ async function importReferenceCsv() {
     status.textContent = "请选择 CSV 文件";
     return;
   }
+  if (file.size > 2 * 1024 * 1024) {
+    status.textContent = "CSV 文件超过 2 MB 上限";
+    return;
+  }
   status.textContent = "正在导入…";
-  const content = await new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => resolve(String(reader.result || "").split(",")[1] || "");
-    reader.onerror = () => reject(reader.error || new Error("读取文件失败"));
-    reader.readAsDataURL(file);
-  });
   try {
+    const content = await new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result || "").split(",")[1] || "");
+      reader.onerror = () => reject(reader.error || new Error("读取文件失败"));
+      reader.readAsDataURL(file);
+    });
     const created = await api("/api/reference-sets/import-csv", {
       method: "POST",
       body: JSON.stringify({
@@ -2693,7 +2704,12 @@ async function renderCase() {
         <div class="query-summary">${[["来源", supplemental ? "事后补查" : "原批次查询"], ["状态", sql.error ? "查询失败" : sql.columns ? "查询完成" : "未执行"], ["耗时", sql.columns ? duration(sql.latency_ms) : "未记录"], ["结果", `${(sql.rows || []).length} 行${sql.truncated ? "（已截断）" : ""}`]].map(([key, value]) => `<span>${escapeHtml(key)}：${escapeHtml(value)}</span>`).join("")}</div>
         ${sqlNotice ? `<p>${escapeHtml(sqlNotice)}</p>` : ""}${renderSqlPanel(sql, detail.contract || {})}`;
       const parameterInputs = Object.entries(queryParams).map(([key, value]) => `<label><span>${escapeHtml(key)}</span><input class="sql-param-input" data-param-key="${escapeHtml(key)}" data-param-type="${typeof value}" value="${escapeHtml(value)}" autocomplete="off"></label>`).join("");
-      const recheckSql = sql.executed_sql || sql.sql_template || (detail.contract || {}).sql_template || "";
+      const original = detail.sql_snapshot;
+      const sameBindings = original?.params && sql.params &&
+        Object.keys(original.params).length === Object.keys(sql.params).length &&
+        Object.entries(sql.params).every(([key, value]) => original.params[key] === value);
+      const recheckSql = sql.executed_sql || (sameBindings && original.executed_sql) ||
+        sql.sql_template || (detail.contract || {}).sql_template || "";
       document.getElementById("tab-sql").insertAdjacentHTML("beforeend", `
         <section class="sql-recheck-section"><h3>只读补查</h3><p class="kicker">可修改绑定参数；SQL 模板保持只读。补查结果不覆盖原快照和评分。</p>
         <div class="sql-param-editor">${parameterInputs || "<span class='kicker'>当前 SQL 无绑定参数</span>"}</div>
