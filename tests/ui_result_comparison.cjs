@@ -26,7 +26,7 @@ const {chromium} = require('playwright');
       panel.innerHTML = renderLlmDiff(window.fixture, {});
       bindLlmDiff(panel);
     });
-    assert.equal(await page.locator('.llm-dim').count(), 7);
+    assert.equal(await page.locator('.llm-dim-cell').count(), 7);
     assert.match(await page.locator('.llm-check-count').textContent(), /6 \/ 7/);
     const first = page.locator('tbody tr').first();
     assert.equal(await first.locator('td').nth(4).textContent(), '2,515,137');
@@ -49,10 +49,13 @@ const {chromium} = require('playwright');
     assert.equal(await page.locator('tbody tr').first().locator('td').nth(2).textContent(), '产销差量');
     await page.locator('[data-diff-sort]').selectOption('original');
     assert.equal(await page.locator('tbody tr').first().locator('td').nth(2).textContent(), '供水量');
+    await page.locator('[data-diff-dimension="period"]').click();
+    assert.equal(await page.locator('.llm-dim-note').isVisible(), true);
+    assert.equal(await page.locator('.llm-dim-note').textContent(), await page.evaluate(() => '期间：' + window.fixture.evaluation.summary));
     for (const width of [1440, 768, 390]) {
       await page.setViewportSize({width, height: 1000});
       assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false, `overflow at ${width}`);
-      assert.equal(await page.locator('.llm-dim-reason').first().evaluate(el => getComputedStyle(el).whiteSpace), 'pre-wrap');
+      assert.equal(await page.locator('.llm-dim-note').first().evaluate(el => getComputedStyle(el).whiteSpace), 'pre-wrap');
     }
     await page.evaluate(() => {
       const panel = document.getElementById('comparison');

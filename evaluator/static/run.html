@@ -1,10 +1,11 @@
 ﻿<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
+  <link rel="icon" href="data:,">
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>测评概览</title>
-  <link rel="stylesheet" href="/static/styles.css?v=question-timing">
+  <link rel="stylesheet" href="/static/styles.css?v=dual-agent">
 </head>
 <body>
   <header class="topbar">
@@ -20,10 +21,11 @@
     <p class="kicker" id="run-meta">运行中</p>
     <div id="run-progress" class="progress-panel" hidden></div>
     <h1 id="run-title">评估指标</h1>
+    <p class="run-subtitle" id="run-subtitle" hidden></p>
     <div class="grid metrics" id="metric-cards"></div>
     <div class="status-strip" id="status-summary"></div>
     <div class="card" id="diagnostics-card">
-      <h2>问题定位</h2>
+      <h2 id="diagnostics-title">问题定位</h2>
       <div class="dimension-strip" id="dimension-metrics"></div>
       <p class="kicker" id="primary-issues"></p>
     </div>
@@ -48,6 +50,6 @@
       <div id="case-table"></div>
     </div>
   </main>
-  <script src="/static/app.js?v=question-timing"></script>
+  <script src="/static/app.js?v=dual-agent"></script>
 </body>
 </html>

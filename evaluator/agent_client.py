@@ -154,23 +154,41 @@ class AgentClient:
         )
 
 
-def client_from_settings(settings: Dict[str, Any], *, platform_session=None, identity=None,
-                         on_session_created=None, model_code="") -> AgentClient:
+def client_from_settings(
+    settings: Dict[str, Any],
+    *,
+    platform_session=None,
+    identity=None,
+    on_session_created=None,
+    model_code="",
+    template_id=None,
+    origin=None,
+    referer=None,
+) -> AgentClient:
     from evaluator.settings import agent_token
 
     agent = settings.get("agent") or {}
     platform = settings.get("platform") or {}
     if platform.get("enabled"):
         from evaluator.stream_client import StreamAgentClient
-        from evaluator.platform_session import STREAM_URL
+        from evaluator.platform_session import STREAM_PATH
         from evaluator.workbench_auth import WORKBENCH_ORIGIN, WORKBENCH_REFERER, WORKBENCH_TEMPLATE
 
+        resolved_origin = origin or WORKBENCH_ORIGIN
+        resolved_referer = referer or WORKBENCH_REFERER
+        resolved_template = WORKBENCH_TEMPLATE if template_id is None else template_id
         return StreamAgentClient.from_options(
             platform,
-            session_id=platform_session["session_id"] or "", task_id=platform_session["task_id"],
-            template_id=WORKBENCH_TEMPLATE, org_id=identity.org_id, login_session=identity.credential,
-            url=STREAM_URL, origin=WORKBENCH_ORIGIN, referer=WORKBENCH_REFERER,
-            on_session_created=on_session_created, model_code=model_code,
+            session_id=platform_session["session_id"] or "",
+            task_id=platform_session["task_id"],
+            template_id=resolved_template,
+            org_id=identity.org_id,
+            login_session=identity.credential,
+            url=resolved_origin + STREAM_PATH,
+            origin=resolved_origin,
+            referer=resolved_referer,
+            on_session_created=on_session_created,
+            model_code=model_code,
         )
     headers = {}
     token = agent_token(settings)

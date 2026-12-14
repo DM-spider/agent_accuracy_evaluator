@@ -80,6 +80,9 @@ def main() -> int:
     if not run:
         print(f"找不到运行批次 {args.run}")
         return 2
+    if run.get("run_mode") == "dual_agent":
+        print("双智能体对比批次不包含 SQL 基准，暂不支持此脚本重判，请在页面复核或改判。")
+        return 2
     contracts = _load_contracts(repo, args.run, st["contracts"])
     if contracts and all(contract.report_spec for contract in contracts.values()):
         print("报告批次使用正文与产物核验，请在平台题目详情复核。")

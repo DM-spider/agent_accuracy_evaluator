@@ -78,6 +78,7 @@ CREATE TABLE IF NOT EXISTS llm_evaluations (
 CREATE TABLE IF NOT EXISTS platform_sessions (
     ref TEXT PRIMARY KEY,
     profile_id TEXT NOT NULL,
+    owner_key TEXT,
     session_id TEXT UNIQUE,
     task_id TEXT,
     task_name TEXT,
@@ -101,7 +102,7 @@ class Repository:
         self._init()
 
     def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.db_path)
+        conn = sqlite3.connect(self.db_path, timeout=15.0)
         conn.row_factory = sqlite3.Row
         return conn
 
@@ -120,6 +121,9 @@ class Repository:
         session_cols = {row[1] for row in conn.execute("PRAGMA table_info(platform_sessions)")}
         if "retired" not in session_cols:
             conn.execute("ALTER TABLE platform_sessions ADD COLUMN retired INTEGER NOT NULL DEFAULT 0")
+        if "owner_key" not in session_cols:
+            conn.execute("ALTER TABLE platform_sessions ADD COLUMN owner_key TEXT")
+            session_cols.add("owner_key")
         session_schema = conn.execute(
             "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'platform_sessions'"
         ).fetchone()[0]
@@ -129,6 +133,7 @@ class Repository:
                 """CREATE TABLE platform_sessions (
                     ref TEXT PRIMARY KEY,
                     profile_id TEXT NOT NULL,
+                    owner_key TEXT,
                     session_id TEXT UNIQUE,
                     task_id TEXT,
                     task_name TEXT,
@@ -137,12 +142,13 @@ class Repository:
                 )"""
             )
             task_name_source = "space_name" if "space_name" in session_cols else "NULL"
+            owner_key_source = "owner_key" if "owner_key" in session_cols else "NULL"
             retired_source = "CASE WHEN space_name IS NOT NULL THEN 1 ELSE retired END" \
                 if "space_name" in session_cols else "retired"
             conn.execute(
                 f"""INSERT INTO platform_sessions
-                    (ref, profile_id, session_id, task_id, task_name, retired, created_at)
-                    SELECT ref, profile_id, session_id, task_id,
+                    (ref, profile_id, owner_key, session_id, task_id, task_name, retired, created_at)
+                    SELECT ref, profile_id, {owner_key_source}, session_id, task_id,
                            {task_name_source}, {retired_source}, created_at
                     FROM platform_sessions_old"""
             )
@@ -154,13 +160,13 @@ class Repository:
                WHERE task_name = '个人空间' OR task_name LIKE '[个人空间]%'"""
         )
 
-    def reserve_platform_session(self, ref: str, profile_id: str) -> bool:
+    def reserve_platform_session(self, ref: str, profile_id: str, owner_key: Optional[str] = None) -> bool:
         with self._connect() as conn:
             return conn.execute(
                 """INSERT OR IGNORE INTO platform_sessions
-                   (ref, profile_id, created_at)
-                   VALUES (?, ?, ?)""",
-                (ref, profile_id, _now()),
+                   (ref, profile_id, owner_key, created_at)
+                   VALUES (?, ?, ?, ?)""",
+                (ref, profile_id, owner_key, _now()),
             ).rowcount == 1
 
     def finish_platform_session(self, ref: str, task_id: str) -> None:
@@ -198,6 +204,25 @@ class Repository:
                                    WHERE task_id IS NOT NULL AND retired = 0 AND profile_id = ?
                                    ORDER BY created_at DESC""",
                                 (profile_id,))
+            return [dict(row) for row in rows]
+
+    def list_platform_sessions_for_owner(self, profile_id: str, owner_key: Optional[str] = None) -> List[Dict[str, Any]]:
+        with self._connect() as conn:
+            if owner_key:
+                rows = conn.execute(
+                    """SELECT * FROM platform_sessions
+                       WHERE task_id IS NOT NULL AND retired = 0
+                         AND (profile_id = ? OR owner_key = ?)
+                       ORDER BY created_at DESC""",
+                    (profile_id, owner_key),
+                )
+            else:
+                rows = conn.execute(
+                    """SELECT * FROM platform_sessions
+                       WHERE task_id IS NOT NULL AND retired = 0 AND profile_id = ?
+                       ORDER BY created_at DESC""",
+                    (profile_id,),
+                )
             return [dict(row) for row in rows]
 
     def run_dir(self, run_id: str) -> Path:
@@ -242,8 +267,11 @@ class Repository:
         out = []
         for row in rows:
             item = dict(row)
+            summary = json.loads(item["summary_json"]) if item.get("summary_json") else {}
             if item.get("summary_json"):
-                item["summary"] = json.loads(item["summary_json"])
+                item["summary"] = summary
+            item["run_mode"] = summary.get("run_mode", "sql_benchmark")
+            item["secondary_agent_name"] = summary.get("secondary_agent_name", "")
             out.append(item)
         return out
 
@@ -254,6 +282,8 @@ class Repository:
             return None
         data = dict(row)
         data["summary"] = json.loads(data["summary_json"]) if data.get("summary_json") else {}
+        data["run_mode"] = data["summary"].get("run_mode", "sql_benchmark")
+        data["secondary_agent_name"] = data["summary"].get("secondary_agent_name", "")
         return data
 
     def save_case(
@@ -267,21 +297,39 @@ class Repository:
         logs: Any = None,
         process_payload: Any = None,
         report_evaluation: Any = None,
+        agent_b_text: str = "",
+        agent_b_raw: Any = None,
+        process_b_payload: Any = None,
+        dual_evaluation: Any = None,
     ) -> None:
         case_dir = self.run_dir(run_id) / "cases" / result.case_id
         case_dir.mkdir(parents=True, exist_ok=True)
         if agent_text or agent_raw is not None:
             payload = {"text": agent_text, "raw": agent_raw}
             (case_dir / "agent_answer.json").write_text(json.dumps(payload, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
+        if agent_b_text or agent_b_raw is not None:
+            payload_b = {"text": agent_b_text, "raw": agent_b_raw}
+            (case_dir / "agent_b_answer.json").write_text(json.dumps(payload_b, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
         if sql_payload is not None:
             (case_dir / "sql_snapshot.json").write_text(json.dumps(sql_payload, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
         if logs is not None:
             (case_dir / "logs.json").write_text(json.dumps(logs, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
         if process_payload is not None:
             self._save_process(case_dir, process_payload)
+        if process_b_payload is not None:
+            self._save_process(case_dir, process_b_payload, process_name="process_b.json", trace_name="trace_b.jsonl")
         if report_evaluation is not None:
             (case_dir / "report_evaluation.json").write_text(
                 json.dumps(report_evaluation, ensure_ascii=False, indent=2), encoding="utf-8"
+            )
+        if dual_evaluation is not None:
+            dual_payload = (
+                dual_evaluation.model_dump(mode="json")
+                if hasattr(dual_evaluation, "model_dump")
+                else dual_evaluation
+            )
+            (case_dir / "dual_evaluation.json").write_text(
+                json.dumps(dual_payload, ensure_ascii=False, indent=2, default=str), encoding="utf-8"
             )
         (case_dir / "result.json").write_text(result.model_dump_json(indent=2), encoding="utf-8")
 
@@ -306,16 +354,23 @@ class Repository:
                 ),
             )
 
-    def _save_process(self, case_dir: Path, payload: Dict[str, Any]) -> None:
+    def _save_process(
+        self,
+        case_dir: Path,
+        payload: Dict[str, Any],
+        *,
+        process_name: str = "process.json",
+        trace_name: str = "trace.jsonl",
+    ) -> None:
         """过程明细单独落盘：原始轨迹写 jsonl，展示用归一化结果写 process.json。"""
         trace = payload.get("trace") or []
-        (case_dir / "process.json").write_text(
+        (case_dir / process_name).write_text(
             json.dumps(process_for_disk(payload), ensure_ascii=False, indent=2, default=str),
             encoding="utf-8",
         )
         if trace:
             lines = [json.dumps(item, ensure_ascii=False, default=str) for item in trace]
-            (case_dir / "trace.jsonl").write_text("\n".join(lines) + "\n", encoding="utf-8")
+            (case_dir / trace_name).write_text("\n".join(lines) + "\n", encoding="utf-8")
 
     def save_llm_evaluation(self, run_id: str, case_id: str, artifact: LlmEvaluationArtifact) -> str:
         """写入唯一权威的 llm_evaluation.json；覆盖前归档旧版本。"""
@@ -400,6 +455,9 @@ class Repository:
                 result = json.loads(result_path.read_text(encoding="utf-8"))
                 for key in ("turn_index", "completion_status", "agent_timings", "alignment"):
                     item[key] = result.get(key)
+                for key in ("agent_b_latency_ms", "agent_b_retries", "agent_b_completion_status", "agent_b_timings"):
+                    if key in result:
+                        item[key] = result.get(key)
             note = notes.get(item["case_id"])
             if note:
                 item["reviewed"] = bool(note["reviewed"])
@@ -419,15 +477,16 @@ class Repository:
         case_dir = self.run_dir(run_id) / "cases" / case_id
         detail = dict(cases[case_id])
         detail["sql_rechecks"] = [json.loads(p.read_text(encoding="utf-8")) for p in sorted((case_dir / "sql_rechecks").glob("*.json"))]
-        for name in ("result.json", "agent_answer.json", "sql_snapshot.json", "llm_evaluation.json",
-                     "report_evaluation.json", "logs.json", "process.json"):
+        for name in ("result.json", "agent_answer.json", "agent_b_answer.json", "sql_snapshot.json",
+                     "llm_evaluation.json", "report_evaluation.json", "dual_evaluation.json",
+                     "logs.json", "process.json", "process_b.json"):
             path = case_dir / name
             key = name.replace(".json", "")
             if path.exists():
                 payload = json.loads(path.read_text(encoding="utf-8"))
                 if name == "llm_evaluation.json" and isinstance(payload, dict):
                     payload.pop("raw_response", None)
-                if name == "process.json" and isinstance(payload, dict) and "tool_covered_ms" not in payload:
+                if name in {"process.json", "process_b.json"} and isinstance(payload, dict) and "tool_covered_ms" not in payload:
                     add_timeline_timing(payload)
                 detail[key] = payload
         with self._connect() as conn:

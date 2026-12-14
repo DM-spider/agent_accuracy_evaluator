@@ -6,8 +6,17 @@ import json
 from pathlib import Path
 
 from openpyxl import Workbook
+from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
 
 from evaluator.contract_loader import load_contracts
+from evaluator.dual_evaluation import (
+    DUAL_A_WIN,
+    DUAL_B_WIN,
+    DUAL_BOTH_POOR,
+    DUAL_DIMENSIONS,
+    DUAL_TIE_CONSISTENT,
+    DUAL_UNEVALUABLE,
+)
 from evaluator.evaluation_metrics import run_evaluation_metrics
 from evaluator.process_review import review_from_process
 from evaluator.report_evaluation import CHECK_LABELS
@@ -33,6 +42,9 @@ def export_xlsx(repo: Repository, run_id: str, dest: Path) -> Path:
     ws = wb.active
     ws.title = "概览"
     ws.append(["指标", "值"])
+    if evaluation.get("run_mode") == "dual_agent" or "dual" in evaluation:
+        _write_dual_sheets(wb, repo, run_id, evaluation)
+        return _save_workbook(wb, dest)
     if "report" in evaluation:
         _write_report_sheets(wb, repo, run_id, evaluation)
         return _save_workbook(wb, dest)
@@ -159,6 +171,134 @@ def export_xlsx(repo: Repository, run_id: str, dest: Path) -> Path:
             ]
         )
     return _save_workbook(wb, dest)
+
+
+EXCEL_MAX_CELL_CHARS = 32767
+
+
+def _sanitize_excel_text(text: str) -> str:
+    cleaned = ILLEGAL_CHARACTERS_RE.sub("", text)
+    if len(cleaned) > EXCEL_MAX_CELL_CHARS:
+        cleaned = cleaned[: EXCEL_MAX_CELL_CHARS - 7] + "...(截断)"
+    return cleaned
+
+
+def _cell_value(value):
+    if value is None or isinstance(value, (int, float, bool)):
+        return value
+    if isinstance(value, str):
+        return _sanitize_excel_text(value)
+    return _sanitize_excel_text(json.dumps(value, ensure_ascii=False, default=str))
+
+
+def _append_safe(ws, values):
+    ws.append([_cell_value(v) for v in values])
+
+
+def _write_dual_sheets(wb, repo, run_id, evaluation):
+    dual = evaluation.get("dual") or {}
+    winner_counts = dual.get("winner_counts") or {}
+    overview = wb.active
+    _append_safe(overview, ["批次", run_id])
+    _append_safe(overview, ["智能体 A", dual.get("agent_a_name") or "智能体 A"])
+    _append_safe(overview, ["智能体 B", dual.get("agent_b_name") or "智能体 B"])
+    overview.append(["计划题数", evaluation.get("total_questions")])
+    overview.append(["双边完成率", dual.get("both_completed_rate")])
+    overview.append(["一致率", dual.get("consistency_rate")])
+    overview.append(["A 胜数", winner_counts.get(DUAL_A_WIN, 0)])
+    overview.append(["B 胜数", winner_counts.get(DUAL_B_WIN, 0)])
+    overview.append(["一致平局数", winner_counts.get(DUAL_TIE_CONSISTENT, 0)])
+    overview.append(["双差数", winner_counts.get(DUAL_BOTH_POOR, 0)])
+    overview.append(["无法评估数", winner_counts.get(DUAL_UNEVALUABLE, 0)])
+    overview.append(["平均耗时 A (ms)", dual.get("avg_latency_a_ms")])
+    overview.append(["平均耗时 B (ms)", dual.get("avg_latency_b_ms")])
+
+    compare_ws = wb.create_sheet("双智能体对比")
+    compare_ws.append([
+        "题号", "提问", "最终结论", "人工改判", "一致性",
+        "A 完成状态", "B 完成状态", "A 耗时ms", "B 耗时ms",
+        "总结", "A 摘要", "B 摘要", "人工备注",
+    ])
+    dims_ws = wb.create_sheet("维度对比")
+    dims_ws.append(["题号", "维度", "一致状态", "占优方", "说明"])
+    diffs_ws = wb.create_sheet("差异明细")
+    diffs_ws.append(["题号", "差异类型", "严重级别", "字段/方面", "智能体 A 值", "智能体 B 值", "说明"])
+    answers_ws = wb.create_sheet("双边回复原文")
+    answers_ws.append(["题号", "提问", "智能体 A 原文", "智能体 B 原文"])
+
+    status_labels = {
+        "MATCH": "一致",
+        "PARTIAL": "部分一致",
+        "MISMATCH": "不一致",
+        "UNKNOWN": "待确认",
+        "NA": "不适用",
+    }
+    winner_labels = {
+        "A": "智能体 A",
+        "B": "智能体 B",
+        "TIE": "平局",
+        "NEITHER": "双差",
+        "UNKNOWN": "未知",
+    }
+    judgments = evaluation.get("case_judgments") or {}
+    for item in repo.list_cases(run_id):
+        case_id = item["case_id"]
+        detail = repo.load_case_detail(run_id, case_id) or {}
+        result = detail.get("result") or {}
+        judgment = judgments.get(case_id) or {}
+        question = result.get("question") or item.get("question") or ""
+        status_a = item.get("completion_status") or result.get("completion_status")
+        status_b = item.get("agent_b_completion_status") or result.get("agent_b_completion_status")
+        latency_a = item.get("agent_latency_ms") if item.get("agent_latency_ms") is not None else result.get("agent_latency_ms")
+        latency_b = item.get("agent_b_latency_ms") if item.get("agent_b_latency_ms") is not None else result.get("agent_b_latency_ms")
+        note = (detail.get("review") or {}).get("note") or item.get("review_note") or ""
+
+        _append_safe(compare_ws, [
+            case_id,
+            question,
+            judgment.get("final_verdict"),
+            judgment.get("manual_verdict"),
+            judgment.get("consistency"),
+            status_a,
+            status_b,
+            latency_a,
+            latency_b,
+            judgment.get("summary") or "",
+            judgment.get("agent_a_summary") or "",
+            judgment.get("agent_b_summary") or "",
+            note,
+        ])
+
+        dimensions = judgment.get("dimensions") or {}
+        for dim_key, dim_label in DUAL_DIMENSIONS.items():
+            entry = dimensions.get(dim_key) or {}
+            _append_safe(dims_ws, [
+                case_id,
+                dim_label,
+                status_labels.get(entry.get("status"), entry.get("status") or ""),
+                winner_labels.get(entry.get("winner"), entry.get("winner") or ""),
+                entry.get("reason") or "",
+            ])
+
+        dual_eval = detail.get("dual_evaluation") or {}
+        eval_body = dual_eval.get("evaluation") if isinstance(dual_eval.get("evaluation"), dict) else dual_eval
+        for diff in (eval_body.get("differences") or []) if isinstance(eval_body, dict) else []:
+            _append_safe(diffs_ws, [
+                case_id,
+                diff.get("type") or "",
+                diff.get("severity") or "",
+                diff.get("field") or "",
+                diff.get("agent_a_value"),
+                diff.get("agent_b_value"),
+                diff.get("explanation") or "",
+            ])
+
+        _append_safe(answers_ws, [
+            case_id,
+            question,
+            (detail.get("agent_answer") or {}).get("text") or "",
+            (detail.get("agent_b_answer") or {}).get("text") or "",
+        ])
 
 
 def _write_report_sheets(wb, repo, run_id, evaluation):

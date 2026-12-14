@@ -10,6 +10,14 @@ from typing import Any, Dict, List, Optional, Sequence
 
 from evaluator.answer_context import align_answer, params_for_period
 from evaluator.adhoc import is_adhoc_case
+from evaluator.dual_evaluation import (
+    DUAL_A_WIN,
+    DUAL_B_WIN,
+    DUAL_BOTH_POOR,
+    DUAL_TIE_CONSISTENT,
+    DUAL_UNEVALUABLE,
+    evaluate_dual_answers,
+)
 from evaluator.llm_evidence import DEFAULT_MAX_INPUT_CHARS, build_evaluation_evidence
 from evaluator.llm_evaluation import apply_reconciliation, unevaluable_artifact, validate_numeric_differences
 from evaluator.performance_trace import retain_earlier_performance
@@ -18,7 +26,9 @@ from evaluator.process_trace import build_process
 from evaluator.models import (
     AgentAnswer,
     CaseContract,
+    CaseMetrics,
     CaseResult,
+    CaseStatus,
     EvaluationVerdict,
     LlmEvaluationArtifact,
     RunContext,
@@ -117,6 +127,8 @@ class Orchestrator:
         sql_executor: Optional[SqlExecutor] = None,
         llm_evaluator: Any = None,
         *,
+        secondary_agent_client: Any = None,
+        run_mode: str = "sql_benchmark",
         concurrency: int = 3,
         enable_watermark: bool = True,
         timestamp_columns: Optional[List[str]] = None,
@@ -125,6 +137,8 @@ class Orchestrator:
         self.contracts = list(contracts)
         self.contracts_by_id = {c.case_id: c for c in self.contracts}
         self.agent_client = agent_client
+        self.secondary_agent_client = secondary_agent_client
+        self.run_mode = run_mode or "sql_benchmark"
         self.sql_executor = sql_executor
         self.llm_evaluator = llm_evaluator
         self.concurrency = max(1, concurrency)
@@ -133,6 +147,8 @@ class Orchestrator:
         self._lock = threading.Lock()
         self.progress: Dict[str, Dict[str, Any]] = {}
         self.session_blocked = False
+        self.session_blocked_a = False
+        self.session_blocked_b = False
 
     def start_run(
         self,
@@ -141,6 +157,11 @@ class Orchestrator:
         *,
         include_non_numeric: bool = True,
     ) -> RunSummary:
+        is_dual = self.run_mode == "dual_agent" or run_context.run_mode == "dual_agent"
+        effective_mode = "dual_agent" if is_dual else (run_context.run_mode or self.run_mode)
+        self.session_blocked = False
+        self.session_blocked_a = False
+        self.session_blocked_b = False
         selected = self._select_cases(case_ids, include_non_numeric)
         summary = RunSummary(
             run_id=run_context.run_id,
@@ -149,6 +170,8 @@ class Orchestrator:
             anchor_time=run_context.anchor_time.isoformat(),
             timezone=run_context.timezone,
             agent_name=run_context.agent_name,
+            secondary_agent_name=run_context.secondary_agent_name,
+            run_mode=effective_mode,
             total_cases=len(selected),
             progress_done=0,
             progress_total=len(selected),
@@ -161,6 +184,7 @@ class Orchestrator:
             "contracts_snapshot.json",
             [c.model_dump(mode="json") for c in selected],
         )
+        sequential_mode = is_dual or bool(getattr(self.agent_client, "sequential", False))
         with self._lock:
             self.progress[run_context.run_id] = {
                 "done": 0,
@@ -172,13 +196,27 @@ class Orchestrator:
                 "queue": [c.case_id for c in selected],
                 "finished": [],
                 "active_cases": {},
-                "sequential": bool(getattr(self.agent_client, "sequential", False)),
+                "sequential": sequential_mode,
             }
         results: List[CaseResult] = []
         started_at = summary.started_at
         pending = [c.case_id for c in selected]
         try:
-            if getattr(self.agent_client, "sequential", False):
+            if is_dual:
+                for turn, contract in enumerate(selected, 1):
+                    with self._lock:
+                        prog = self.progress[run_context.run_id]
+                        prog["current"] = contract.case_id
+                        prog["current_index"] = turn
+                        prog["current_question"] = contract.question
+                    result = self._run_dual_one(run_context, contract, turn)
+                    results.append(result)
+                    pending.remove(contract.case_id)
+                    with self._lock:
+                        prog = self.progress[run_context.run_id]
+                        prog["done"] = len(results)
+                        prog["finished"] = [item.case_id for item in results]
+            elif getattr(self.agent_client, "sequential", False):
                 for turn, contract in enumerate(selected, 1):
                     with self._lock:
                         prog = self.progress[run_context.run_id]
@@ -227,16 +265,32 @@ class Orchestrator:
             raise
         order = {c.case_id: i for i, c in enumerate(selected)}
         results.sort(key=lambda r: order.get(r.case_id, 999))
+        if is_dual:
+            final_status = RunStatus.INTERRUPTED if (self.session_blocked_a and self.session_blocked_b) else RunStatus.COMPLETED
+        else:
+            final_status = RunStatus.INTERRUPTED if self.session_blocked else RunStatus.COMPLETED
         summary = score_run(
             run_context.run_id,
             results,
             agent_name=run_context.agent_name,
             anchor_time=run_context.anchor_time.isoformat(),
             timezone_name=run_context.timezone,
-            watermark_stable=all("WATERMARK_CHANGED" not in r.error_types for r in results),
-            status=RunStatus.INTERRUPTED if self.session_blocked else RunStatus.COMPLETED,
+            watermark_stable=True if is_dual else all("WATERMARK_CHANGED" not in r.error_types for r in results),
+            status=final_status,
             consistency_threshold=run_context.consistency_threshold,
         )
+        summary.run_mode = effective_mode
+        summary.secondary_agent_name = run_context.secondary_agent_name
+        if is_dual:
+            b_latencies = [r.agent_b_latency_ms for r in results if r.agent_b_latency_ms > 0]
+            summary.timing_summary.update(
+                {
+                    "agent_b_completed_count": sum(r.agent_b_completion_status == "completed" for r in results),
+                    "agent_b_completed_avg_ms": round(sum(b_latencies) / len(b_latencies), 2) if b_latencies else None,
+                    "session_blocked_a": self.session_blocked_a,
+                    "session_blocked_b": self.session_blocked_b,
+                }
+            )
         summary.started_at = started_at
         summary.finished_at = _now()
         summary.progress_done = len(results)
@@ -256,7 +310,7 @@ class Orchestrator:
                 "current_question": None,
                 "queue": [c.case_id for c in selected],
                 "finished": [item.case_id for item in results],
-                "sequential": bool(getattr(self.agent_client, "sequential", False)),
+                "sequential": sequential_mode,
             }
         return summary
 
@@ -357,6 +411,175 @@ class Orchestrator:
             return self.agent_client.ask(contract, run_context)
         finally:
             self._set_case_phase(run_context, contract, "evaluating")
+
+    def _ask_dual_side(self, client: Any, contract: CaseContract, run_context: RunContext) -> AgentAnswer:
+        if client is None:
+            return AgentAnswer(
+                case_id=contract.case_id,
+                question=contract.question,
+                error="agent client missing",
+                completion_status="failed",
+            )
+        try:
+            if isinstance(client, StreamAgentClient):
+                return client.ask(contract, run_context)
+            return client.ask(contract, run_context)
+        except Exception as exc:
+            err_msg = f"{type(exc).__name__}: {exc}"
+            secret = getattr(client, "login_session", "")
+            if isinstance(secret, str) and secret:
+                err_msg = err_msg.replace(secret, "[REDACTED]")
+            return AgentAnswer(
+                case_id=contract.case_id,
+                question=contract.question,
+                error=err_msg[:500],
+                completion_status="failed",
+            )
+
+    def _build_process_with_narrative(self, answer: Optional[AgentAnswer], question: str) -> Optional[Dict[str, Any]]:
+        if answer is None:
+            return None
+        process_payload = build_process(answer)
+        if process_payload:
+            from evaluator.process_narrative import narrate, needs_narrative
+            if needs_narrative(process_payload):
+                narrative = narrate(self.llm_evaluator, process_payload, question)
+                if narrative:
+                    process_payload["narrative"] = narrative
+        return process_payload
+
+    def _run_dual_one(self, run_context: RunContext, contract: CaseContract, turn: int) -> CaseResult:
+        self._set_case_phase(run_context, contract, "preparing")
+        try:
+            return self._evaluate_dual_case(run_context, contract, turn)
+        finally:
+            with self._lock:
+                progress = self.progress.get(run_context.run_id)
+                if progress:
+                    progress.get("active_cases", {}).pop(contract.case_id, None)
+
+    def _evaluate_dual_case(self, run_context: RunContext, contract: CaseContract, turn: int) -> CaseResult:
+        logs: Dict[str, Any] = {"run_mode": "dual_agent", "exceptions": []}
+        answer_a: Optional[AgentAnswer] = None
+        answer_b: Optional[AgentAnswer] = None
+
+        self._set_case_phase(run_context, contract, "asking", _now(), time.perf_counter())
+        send_a = not self.session_blocked_a
+        send_b = not self.session_blocked_b
+
+        if send_a or send_b:
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                fut_a = pool.submit(self._ask_dual_side, self.agent_client, contract, run_context) if send_a else None
+                fut_b = (
+                    pool.submit(self._ask_dual_side, self.secondary_agent_client, contract, run_context)
+                    if send_b
+                    else None
+                )
+                if fut_a is not None:
+                    answer_a = fut_a.result()
+                if fut_b is not None:
+                    answer_b = fut_b.result()
+
+        if send_a:
+            if answer_a is not None and answer_a.completion_status not in {"completed", "not_sent"}:
+                self.session_blocked_a = True
+            if getattr(self.agent_client, "halted", False):
+                self.session_blocked_a = True
+        if send_b:
+            if answer_b is not None and answer_b.completion_status not in {"completed", "not_sent"}:
+                self.session_blocked_b = True
+            if getattr(self.secondary_agent_client, "halted", False):
+                self.session_blocked_b = True
+        self.session_blocked = self.session_blocked_a or self.session_blocked_b
+
+        if answer_a and answer_a.error:
+            logs["agent_a_error"] = answer_a.error
+        elif not send_a:
+            logs["agent_a_error"] = "SESSION_BLOCKED: previous turn did not complete"
+        if answer_b and answer_b.error:
+            logs["agent_b_error"] = answer_b.error
+        elif not send_b:
+            logs["agent_b_error"] = "SESSION_BLOCKED: previous turn did not complete"
+
+        self._set_case_phase(run_context, contract, "evaluating")
+        agent_a_name = run_context.agent_name or "智能体 A"
+        agent_b_name = run_context.secondary_agent_name or "智能体 B"
+        dual_artifact = evaluate_dual_answers(
+            self.llm_evaluator,
+            contract,
+            answer_a,
+            answer_b,
+            agent_a_name=agent_a_name,
+            agent_b_name=agent_b_name,
+        )
+        winner = dual_artifact.evaluation.winner
+
+        a_ok = bool(answer_a and not answer_a.error and answer_a.completion_status == "completed" and (answer_a.text or "").strip())
+        b_ok = bool(answer_b and not answer_b.error and answer_b.completion_status == "completed" and (answer_b.text or "").strip())
+
+        error_types: List[str] = []
+        not_scored_reason: Optional[str] = None
+        primary_failure: Optional[str] = None
+        if winner in {DUAL_A_WIN, DUAL_B_WIN, DUAL_TIE_CONSISTENT}:
+            status = CaseStatus.PASS
+        elif winner == DUAL_BOTH_POOR:
+            status = CaseStatus.FAIL
+            primary_failure = DUAL_BOTH_POOR
+            error_types.append(DUAL_BOTH_POOR)
+        else:
+            if not a_ok and not b_ok:
+                status = CaseStatus.NOT_SCORED
+                not_scored_reason = (
+                    "NOT_SENT_SESSION_BLOCKED" if (answer_a is None and answer_b is None) else "BOTH_AGENTS_FAILED"
+                )
+                primary_failure = not_scored_reason
+                error_types.append(not_scored_reason)
+            else:
+                status = CaseStatus.REVIEW
+                primary_failure = dual_artifact.error or DUAL_UNEVALUABLE
+                if dual_artifact.error:
+                    error_types.append(dual_artifact.error)
+
+        result = CaseResult(
+            case_id=contract.case_id,
+            question=contract.question,
+            scene_big=contract.scene_big,
+            result_type=contract.result_type,
+            numeric_evaluable=contract.numeric_evaluable,
+            status=status,
+            not_scored_reason=not_scored_reason,
+            primary_failure=primary_failure,
+            error_types=error_types,
+            metrics=CaseMetrics(
+                accuracy=1.0 if winner == DUAL_TIE_CONSISTENT else None,
+                auto_resolved=status not in {CaseStatus.REVIEW, CaseStatus.NOT_SCORED},
+            ),
+            agent_latency_ms=answer_a.latency_ms if answer_a else 0,
+            retries=answer_a.retries if answer_a else 0,
+            turn_index=turn,
+            completion_status=answer_a.completion_status if answer_a else "not_sent",
+            agent_timings=answer_a.timings if answer_a else {},
+            agent_b_latency_ms=answer_b.latency_ms if answer_b else 0,
+            agent_b_retries=answer_b.retries if answer_b else 0,
+            agent_b_completion_status=answer_b.completion_status if answer_b else "not_sent",
+            agent_b_timings=answer_b.timings if answer_b else {},
+        )
+
+        process_a = self._build_process_with_narrative(answer_a, contract.question)
+        process_b = self._build_process_with_narrative(answer_b, contract.question)
+        self.repo.save_case(
+            run_context.run_id,
+            result,
+            agent_text=answer_a.text if answer_a else "",
+            agent_raw=_agent_raw(answer_a),
+            logs=logs,
+            process_payload=process_a,
+            agent_b_text=answer_b.text if answer_b else "",
+            agent_b_raw=_agent_raw(answer_b),
+            process_b_payload=process_b,
+            dual_evaluation=dual_artifact,
+        )
+        return result
 
     def _run_one(self, run_context: RunContext, contract: CaseContract, turn: int = 0) -> CaseResult:
         self._set_case_phase(run_context, contract, "preparing")
