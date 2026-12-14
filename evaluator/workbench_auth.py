@@ -16,7 +16,7 @@ from urllib.parse import parse_qsl, urlsplit
 import httpx
 
 
-WORKBENCH_ORIGIN = "https://assistant.sz-water.com.cn"
+WORKBENCH_ORIGIN = "https://ileak.sz-water.com.cn"
 WORKBENCH_REFERER = WORKBENCH_ORIGIN + "/szleakage-workspace/"
 WORKBENCH_REDIRECT_URI = WORKBENCH_REFERER
 WORKBENCH_TEMPLATE = "883759097477976064"

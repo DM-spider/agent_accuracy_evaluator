@@ -13,6 +13,8 @@ from evaluator.run_context import build_run_context, to_pg_params, preview_sql
 from evaluator.session_guard import SessionGuard
 from evaluator.sql_executor import SqlExecutor
 from evaluator.stream_client import StreamAgentClient, safe_time_hints, sse_frames
+from evaluator.performance_trace import PERFORMANCE_EVENT
+from evaluator.process_trace import build_process
 
 
 def frame(kind, **kwargs):
@@ -116,6 +118,60 @@ def test_terminal_platform_failure_is_retried_then_succeeds(contract, ctx):
     assert [a["completion_status"] for a in answer.response_body["attempts"]] == ["failed", "completed"]
     assert answer.response_body["attempts"][0]["error"] == "REMOTE_RESPONSE.FAILED"
     assert not client.halted
+
+
+def test_performance_sse_survives_http_retry(contract, ctx):
+    calls = []
+
+    def handle(request):
+        calls.append(request)
+        offset = len(calls)
+        content = frame(PERFORMANCE_EVENT, request_id=str(offset) * 32, trace_id="b" * 32,
+                        stage="invoke", status="ok", duration_ms=30, started_ms=10,
+                        attempt=1, page_no=0, access_token="private-token")
+        content += failed() if offset == 1 else done("正常")
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=Chunks(content))
+
+    client = StreamAgentClient(session_id="s", task_id="t", template_id="tpl", org_id="org",
+                               login_session="secret-cookie", retries=1, retry_backoff_seconds=0,
+                               transport=httpx.MockTransport(handle))
+    answer = client.ask(contract, ctx)
+    assert answer.completion_status == "completed"
+    assert "private-token" not in answer.model_dump_json()
+    performance = build_process(answer)["performance"]
+    assert [event["request_id"] for event in performance["events"]] == ["1" * 32, "2" * 32]
+    assert performance["stages"][0]["total_covered_ms"] == 60
+
+
+def test_progress_counts_time_during_stream_and_stops_before_sql(tmp_path, contract, ctx):
+    observed = []
+
+    def handle(request):
+        current, = orch.get_progress(ctx.run_id)["active_cases"]
+        observed.append(current)
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=Chunks(done("正常")))
+
+    class DB(SqlExecutor):
+        def query(self, sql_template, params=None):
+            current, = orch.get_progress(ctx.run_id)["active_cases"]
+            assert current["phase"] == "sql"
+            assert current["ask_elapsed_ms"] is None
+            self.checked = True
+            return SqlSnapshot(error="fixture")
+
+    repo = Repository(db_path=tmp_path / "e.db", runs_dir=tmp_path / "runs")
+    client = StreamAgentClient(session_id="s", task_id="t", template_id="tpl", org_id="org",
+                               login_session="secret-cookie", transport=httpx.MockTransport(handle))
+    db = DB(connect=lambda: None)
+    orch = Orchestrator(repo, [contract], agent_client=client, sql_executor=db, enable_watermark=False)
+    orch.start_run(ctx, [contract.case_id])
+    current, = observed
+    assert current["case_id"] == contract.case_id
+    assert current["phase"] == "asking"
+    assert current["ask_started_at"].endswith("+00:00")
+    assert current["ask_elapsed_ms"] >= 0
+    assert db.checked
+    assert orch.get_progress(ctx.run_id)["active_cases"] == []
 
 
 def test_retries_exhausted_halts_session(contract, ctx):

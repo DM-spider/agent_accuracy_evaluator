@@ -1,0 +1,4 @@
+﻿run_id,case_id,auto_verdict,manual_verdict,reason_code,dimensions,note,evidence,annotator,prompt_version,model,code_version,created_at
+20261211_154751_75f0,CX-027,PARTIAL,QUALIFIED,LLM_MISJUDGE,period,sql 用的时间也是 9月份，这里统计期间口径是一致的,题目请求期间为202612，回答采用202609（最新快照），未覆盖请求月份。,jerrywork,v1,deepseek-v4-flash,2f5223b,2026-12-11T16:01:31+08:00
+20261211_154751_75f0,DMA-017,UNQUALIFIED,QUALIFIED,OTHER,period;scope;row_coverage,sql 没给出答案，说明 12 月份无数据，智能体给出 11 月份数据,,jerrywork,v1,deepseek-v4-flash,2f5223b,2026-12-11T16:25:17+08:00
+20261211_154751_75f0,JL-019,UNQUALIFIED,QUALIFIED,OTHER,row_coverage;numeric_accuracy,基准错了，当前基准表和智能体用的底表不一致,,jerrywork,v1,deepseek-v4-flash,2f5223b,2026-12-11T16:30:43+08:00

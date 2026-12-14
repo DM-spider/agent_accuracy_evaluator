@@ -13,6 +13,7 @@ from evaluator.evaluation_metrics import run_evaluation_metrics
 from evaluator.models import CaseContract
 from evaluator.normalizer import parse_number
 from evaluator.process_review import review_from_process
+from evaluator.process_trace import add_timeline_timing
 from evaluator.reconcile import align_rows
 from evaluator.report_evaluation import CHECK_LABELS
 from evaluator.verdict import ISSUE_LABELS
@@ -286,22 +287,27 @@ def differences_html(differences, measures):
 
 def timeline_duration(ms):
     parsed = number(ms)
-    if parsed is None or parsed <= 0:
-        return "—"
+    if parsed is None or parsed < 0:
+        return "未记录"
+    if parsed == 0:
+        return "0秒"
     precision = Decimal("0.1" if parsed >= 10000 else "0.01")
-    seconds = Decimal(parsed / 1000).quantize(precision, rounding=ROUND_HALF_UP)
+    seconds = (Decimal(str(parsed)) / 1000).quantize(precision, rounding=ROUND_HALF_UP)
+    if seconds >= 60:
+        return f"{int(seconds // 60)}分{seconds % 60:.1f}秒"
     return f"{seconds}秒"
 
 
 def timeline_entry_html(entry):
     kind = entry.get("kind")
     step = entry.get("step") or {}
-    timestamp = timeline_duration(entry.get("t_ms", step.get("t_ms")))
-    time_html = f'<span class="proc-t">{timestamp}</span>'
+    timing = entry.get("timing") or {}
+    start = timeline_duration(timing.get("started_ms"))
     if kind in ("thought", "note"):
         label = "推理" if kind == "thought" else "叙述"
         return (
-            f'<li class="proc-item"><div class="proc-head">{time_html}<span class="proc-kind">{label}</span></div>'
+            f'<li class="proc-item"><div class="proc-head"><span class="proc-kind">{label}</span></div>'
+            f'<div class="proc-t">事件累计 {start}</div>'
             f'<p class="preserve">{h(entry.get("text") or "")}</p></li>'
         )
 
@@ -317,8 +323,6 @@ def timeline_entry_html(entry):
     meta = []
     if step.get("rows") is not None:
         meta.append(f'{step["rows"]} 行')
-    if step.get("latency_ms") is not None:
-        meta.append(timeline_duration(step["latency_ms"]))
     if step.get("exit_reason"):
         meta.append(str(step["exit_reason"]))
     meta_html = f'<span class="proc-meta">{h(" · ".join(meta))}</span>' if meta else ""
@@ -331,11 +335,54 @@ def timeline_entry_html(entry):
         blocks.append(f'<details class="proc-command"><summary>查看命令</summary><pre>{h(step["command"])}</pre></details>')
     if step.get("excerpt"):
         blocks.append(f'<div class="proc-line"><span class="proc-key">输出摘录</span>{h(step["excerpt"])}</div>')
+    span = (f'开始累计 {start} · 本段耗时 {timeline_duration(timing.get("duration_ms"))}'
+            f' · 结束累计 {timeline_duration(timing.get("finished_ms"))}')
     return (
-        f'<li class="proc-item proc-step" data-step-status="{h(status)}"><div class="proc-head">{time_html}'
+        f'<li class="proc-item proc-step" data-step-status="{h(status)}"><div class="proc-head">'
         f'<span class="proc-kind">{label}</span><strong>{h(title)}</strong>'
-        f'<span class="proc-badge">{h(status_label)}</span>{meta_html}</div>{"".join(blocks)}</li>'
+        f'<span class="proc-badge">{h(status_label)}</span>{meta_html}</div>'
+        f'<div class="proc-t">{span}</div>{"".join(blocks)}</li>'
     )
+
+
+def performance_html(performance):
+    if not performance:
+        return '<p class="note">未记录执行器分段事件。</p>'
+    stages = "".join(f'<li>{h(row["label"])} · {row["count"]} 次 · 累计占用 '
+                     f'{timeline_duration(row["total_covered_ms"])}</li>' for row in performance["stages"])
+    events = performance["events"]
+    rows = []
+    for event in events[:120]:
+        info = [event.get("command_code"), event.get("section"), event.get("metric_id"), f'尝试 {event["attempt"]}']
+        if event.get("page_no") is not None:
+            info.append(f'页码 {event["page_no"]}')
+        if event.get("retry_reason"):
+            info.append(event["retry_reason"])
+        if "planned_commands" in event:
+            info.append(f'计划 {event["planned_commands"]} 条')
+        if "evidence_reused" in event:
+            info.append("复用证据" if event["evidence_reused"] else "未复用证据")
+        for key, label in (("requested_period", "请求期"), ("actual_period", "实际期")):
+            if event.get(key):
+                info.append(f'{label} {event[key]}')
+        rows.append([h(event["label"]), *(timeline_duration(event.get(key)) for key in
+                     ("started_ms", "duration_ms", "finished_ms")), h(event["status_label"]), h(" · ".join(filter(None, info)))])
+    content = '<p class="note">累计时间从执行器请求起算，同阶段重叠区间按一次计。</p>'
+    if performance["truncated"]:
+        content += '<p class="notice">执行器事件达到采集上限，统计仅覆盖已记录事件。</p>'
+    content += f'<ul>{stages}</ul>'
+    sections = performance.get("sections") or []
+    if sections:
+        section_rows = [[h(row["section"]), h(row["planned_commands"] if row["planned_commands"] is not None else "未记录"),
+                         h(row["invokes"]), h(row["pages"]), h(row["retries"]), timeline_duration(row["duration_ms"]),
+                         h(row["status_label"]), {True: "是", False: "否", None: "未记录"}[row["evidence_reused"]]]
+                        for row in sections]
+        content += table(["章节", "计划命令", "Invoke", "成功页数", "重试", "取证耗时", "数据状态", "复用证据"],
+                         section_rows, numeric_cols=(1, 2, 3, 4, 5))
+    content += table(["阶段", "开始累计", "本段耗时", "结束累计", "状态", "调用信息"], rows, numeric_cols=(1, 2, 3))
+    if len(events) > 120:
+        content += f'<p class="note">仅展示前 120 条，共 {len(events)} 条。</p>'
+    return disclosure(f"执行器分段计时（{len(events)} 条）", content)
 
 
 def process_html(process, review, result, index, events):
@@ -344,10 +391,12 @@ def process_html(process, review, result, index, events):
         if isinstance(events, list) and events:
             rows = [[timeline_duration(event.get("elapsed_ms")), h(event.get("type") or "")] for event in events[:80]]
             note = '<p class="note">本题仅保存了事件类型与时刻。</p>'
-            return heading + disclosure("查看执行时间轴", note + table(["时刻", "事件"], rows, numeric_cols=(0,))) + "</section>"
+            return heading + disclosure("查看执行时间轴", note + table(["事件累计", "事件"], rows, numeric_cols=(0,))) + "</section>"
         return heading + '<p class="note">本题未记录执行过程。</p></section>'
 
     summary = process.get("summary") or {}
+    if "tool_covered_ms" not in process:
+        add_timeline_timing(process)
     timings = result.get("agent_timings") or {}
     completion = summary.get("completion_status") or result.get("completion_status")
     verdict_status, verdict_label = PROCESS_VERDICTS[review["verdict"]]
@@ -371,7 +420,11 @@ def process_html(process, review, result, index, events):
     timeline = '<p class="empty">本题没有记录到工具调用或推理摘要。</p>'
     if entries:
         limit = 120  # 与平台执行时间轴的展示上限一致。
-        timeline = '<ol class="proc-timeline">' + "".join(timeline_entry_html(entry) for entry in entries[:limit]) + '</ol>'
+        timing_note = "累计时间从本次问数发出起算"
+        if process.get("tool_covered_ms") is not None:
+            timing_note += f' · 工具区间累计占用 {timeline_duration(process["tool_covered_ms"])}（重叠按一次计）'
+        timeline = f'<p class="note">{timing_note}</p><ol class="proc-timeline">'
+        timeline += "".join(timeline_entry_html(entry) for entry in entries[:limit]) + '</ol>'
         if len(entries) > limit:
             timeline += f'<p class="note">仅显示前 {limit} 条，共 {len(entries)} 条。</p>'
     findings = []
@@ -381,7 +434,7 @@ def process_html(process, review, result, index, events):
         findings.append(f'<li>{h(finding["severity_label"])} · {h(finding["title"])}{location}</li>')
     findings_html = '<h4>过程异常</h4><ul class="formula">' + "".join(findings) + "</ul>" if findings else ""
     detail = disclosure("查看执行时间轴", timeline + findings_html)
-    return heading + overview + warnings + detail + "</section>"
+    return heading + overview + warnings + detail + performance_html(process.get("performance")) + "</section>"
 
 
 def report_case_content(detail):

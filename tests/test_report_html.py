@@ -133,7 +133,9 @@ def test_export_includes_detailed_process_timeline(tmp_path, monkeypatch):
     assert 'id="process-1"><h3>执行过程</h3>' in html
     assert "1 次调用超时（第 1 次调用）" in html
     assert "0.22 秒" in html and "9.70 秒" in html
-    assert "0.13秒" in html and "0.50秒" in html and "0 行 · 9.20秒 · deadline" in html
+    assert "事件累计 0.13秒" in html
+    assert "开始累计 0.50秒 · 本段耗时 9.20秒 · 结束累计 9.70秒" in html
+    assert "0 行 · deadline" in html
     assert "查看执行时间轴" in html and "查看关键步骤与过程异常" not in html
     assert html.index("先确定查询范围") < html.index("开始查询\n覆盖本月") < html.index("生产查询")
     assert 'data-step-status="timeout"' in html

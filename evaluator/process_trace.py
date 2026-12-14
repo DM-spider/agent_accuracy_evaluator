@@ -17,6 +17,10 @@ import json
 import re
 from typing import Any, Dict, List, Optional, Sequence
 
+from evaluator.performance_trace import (
+    MAX_PERFORMANCE_EVENTS, PERFORMANCE_EVENT, STAGE_LABELS, STATUS_LABELS, covered_ms,
+    milliseconds, safe_performance_event, summarize_performance, summarize_sections,
+)
 from evaluator.process_review import review_process
 
 # 单题上限：条目数与单条文本都要有界，避免一次长任务把内存和详情接口撑爆。
@@ -60,13 +64,24 @@ class TraceRecorder:
     def __init__(self, secret: str = ""):
         self.secret = secret or ""
         self._items: List[Dict[str, Any]] = []
+        self._performance_count = 0
         self.truncated = False
+        self.performance_truncated = False
 
     def add(self, kind: str, elapsed_ms: float, payload: Optional[Dict[str, Any]] = None) -> None:
-        if len(self._items) >= MAX_ITEMS:
+        if kind == PERFORMANCE_EVENT:
+            if self._performance_count >= MAX_PERFORMANCE_EVENTS:
+                self.performance_truncated = True
+                return
+            safe_payload = safe_performance_event(payload, self.secret)
+            if safe_payload is None:
+                return
+            self._performance_count += 1
+        elif len(self._items) - self._performance_count >= MAX_ITEMS:
             self.truncated = True
             return
-        safe_payload = self._sanitize(payload or {})
+        else:
+            safe_payload = self._sanitize(payload or {})
         if (kind == "function_call" and isinstance(safe_payload, dict)
                 and "arguments" in safe_payload
                 and not isinstance(_loads(safe_payload["arguments"]), dict)):
@@ -240,6 +255,31 @@ def _apply_output(step: Dict[str, Any], item: Dict[str, Any], t_ms: float) -> No
     step["excerpt"] = _excerpt(text)
 
 
+def add_timeline_timing(process: Dict[str, Any]) -> None:
+    """补齐新旧记录的相对时间，工具重叠区间按一次占用计算。"""
+    entries = process.get("timeline")
+    if not entries and process.get("steps"):
+        entries = [{"kind": "step", "t_ms": step.get("t_ms"), "step": step} for step in process["steps"]]
+        process["timeline"] = entries
+    intervals = []
+    for entry in entries or []:
+        step = entry.get("step") or {}
+        start = milliseconds(entry.get("t_ms", step.get("t_ms")))
+        finish = milliseconds(step.get("finished_ms"))
+        elapsed = milliseconds(step.get("latency_ms"))
+        if step.get("tool") == "output" and not step.get("command"):
+            start, elapsed = None, None
+        if start is not None and finish is None and elapsed is not None:
+            finish = start + elapsed
+        if start is not None and finish is not None and finish >= start:
+            elapsed = round(finish - start, 2)
+            intervals.append((start, finish))
+        elif start is not None and finish is not None:
+            elapsed, finish = None, None
+        entry["timing"] = {"started_ms": start, "duration_ms": elapsed, "finished_ms": finish}
+    process["tool_covered_ms"] = covered_ms(intervals) if intervals else None
+
+
 def build_process(answer: Any) -> Dict[str, Any]:
     """把一次问答的中间条目归一化成时间轴与过程统计。"""
     body = getattr(answer, "response_body", None) or {}
@@ -254,6 +294,7 @@ def build_process(answer: Any) -> Dict[str, Any]:
         error=str(getattr(answer, "error", "") or ""),
         answer_text=str(getattr(answer, "text", "") or ""),
         truncated=bool(body.get("process_truncated")),
+        performance_truncated=bool(body.get("performance_truncated")),
     )
 
 
@@ -266,6 +307,7 @@ def build_process_from_entries(
     error: str = "",
     answer_text: str = "",
     truncated: bool = False,
+    performance_truncated: bool = False,
 ) -> Dict[str, Any]:
     """同一套归一化逻辑，直接吃原始条目——回填旧存档时用。"""
     steps: List[Dict[str, Any]] = []
@@ -273,11 +315,21 @@ def build_process_from_entries(
     notes: List[Dict[str, Any]] = []
     events: List[Dict[str, Any]] = []
     pending: Dict[str, Dict[str, Any]] = {}
+    performance_events: List[Dict[str, Any]] = []
 
     for entry in entries:
         kind = str(entry.get("kind") or "")
         payload = entry.get("payload") or {}
         t_ms = entry.get("t_ms")
+        if kind == PERFORMANCE_EVENT:
+            event = safe_performance_event(payload)
+            if event is not None:
+                start = event.get("started_ms")
+                event["finished_ms"] = round(start + event["duration_ms"], 2) if start is not None else None
+                event["label"] = STAGE_LABELS[event["stage"]]
+                event["status_label"] = STATUS_LABELS[event["status"]]
+                performance_events.append(event)
+            continue
         if kind in TERMINAL_KINDS:
             events.append({"t_ms": t_ms, "type": str(payload.get("type") or kind)})
             continue
@@ -361,7 +413,7 @@ def build_process_from_entries(
     if truncated:
         flags.append("TRACE_TRUNCATED")
 
-    return {
+    process = {
         "schema_version": "v1",
         "case_id": case_id,
         "summary": summary,
@@ -383,3 +435,11 @@ def build_process_from_entries(
         "truncated": truncated,
         "trace": list(entries),
     }
+    add_timeline_timing(process)
+    if performance_events or performance_truncated:
+        sections = summarize_sections(performance_events)
+        for section in sections:
+            section["status_label"] = STATUS_LABELS.get(section["status"], "未记录")
+        process["performance"] = {"events": performance_events, "stages": summarize_performance(performance_events),
+                                  "sections": sections, "truncated": performance_truncated}
+    return process

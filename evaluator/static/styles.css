@@ -101,6 +101,7 @@ button { cursor: pointer; }
 .progress-head { display: flex; justify-content: space-between; gap: 12px; align-items: baseline; flex-wrap: wrap; }
 .progress-head strong { font-size: 16px; }
 .progress-head span { color: var(--muted); font-size: 13px; }
+.progress-cases { margin: 8px 0 0; padding: 0; list-style: none; font-variant-numeric: tabular-nums; }
 .progress-bar { height: 8px; margin: 10px 0 0; background: #edf2f3; overflow: hidden; }
 .progress-bar i { display: block; height: 100%; background: var(--teal); }
 
@@ -373,6 +374,7 @@ pre { white-space: pre-wrap; overflow-wrap: anywhere; }
 .proc-status-pending::before { background: #fff; border: 2px solid #aab6ba; }
 .proc-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 8px; font-size: 13px; }
 .proc-t { color: #7c878b; font-variant-numeric: tabular-nums; min-width: 58px; }
+.proc-table-scroll { overflow-x: auto; }
 .proc-kind { font-size: 11px; padding: 0 6px; border: 1px solid #dce3e5; border-radius: 4px; color: #596367; }
 .proc-badge { font-size: 11px; padding: 0 6px; border-radius: 4px; background: #eef2f3; color: #596367; }
 .proc-status-ok .proc-badge { background: rgba(31, 111, 107, 0.12); color: #1f6f6b; }

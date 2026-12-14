@@ -673,6 +673,7 @@ def get_progress(run_id: str) -> Dict[str, Any]:
         "current": current,
         "current_index": len(finished) + 1 if pending else None,
         "current_question": current_question,
+        "active_cases": [],
         "queue": queue,
         "finished": finished,
         "pending": pending[1:] if pending else [],

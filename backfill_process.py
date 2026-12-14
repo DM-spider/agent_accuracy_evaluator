@@ -70,6 +70,7 @@ def rebuild_payload(
         error=str(summary.get("error") or ""),
         answer_text=answer_text,
         truncated=bool(process.get("truncated")),
+        performance_truncated=bool((process.get("performance") or {}).get("truncated")),
     )
     # 与详情接口读时重算保持同一口径：旧批次读超时且没收到响应头的，补判成平台无响应。
     payload["review"] = review_from_process(payload, answer_text, timings)

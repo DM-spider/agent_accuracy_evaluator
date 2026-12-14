@@ -14,6 +14,7 @@ from urllib.parse import urlsplit
 import httpx
 
 from evaluator.models import AgentAnswer, CaseContract, RunContext
+from evaluator.performance_trace import PERFORMANCE_EVENT, retain_earlier_performance
 from evaluator.platform_session import STREAM_URL, authorization_status, platform_headers, valid_platform_id
 from evaluator.process_trace import TERMINAL_KINDS, TraceRecorder
 from evaluator.report_evaluation import artifact_records
@@ -184,7 +185,7 @@ class StreamAgentClient:
     def close(self):
         pass
 
-    def ask(self, case: CaseContract, run_context: RunContext) -> AgentAnswer:
+    def ask(self, case: CaseContract, run_context: RunContext, *, on_request_start=None) -> AgentAnswer:
         answer = AgentAnswer(case_id=case.case_id, question=case.question, http_url=self.url,
                              http_status=0, completion_status="unknown")
         if self.halted:
@@ -196,14 +197,18 @@ class StreamAgentClient:
             answer.completion_status = "not_sent"
             return answer
         attempts = []
+        previous = {}
         for index in range(self.retries + 1):
             if index:
                 time.sleep(self.retry_backoff_seconds)
-            answer = self._ask_once(case, run_context)
+            answer = self._ask_once(case, run_context, on_request_start=on_request_start if not index else None)
+            if index:
+                retain_earlier_performance(previous, answer.response_body)
             attempts.append({"attempt": index + 1, "completion_status": answer.completion_status,
                              "error": answer.error, "latency_ms": answer.latency_ms})
-            if not self._retryable(answer):
+            if index == self.retries or not self._retryable(answer):
                 break
+            previous = answer.response_body
         answer.retries = len(attempts) - 1
         answer.timings["attempts"] = len(attempts)
         answer.response_body["attempts"] = attempts
@@ -217,7 +222,7 @@ class StreamAgentClient:
         return (bool(answer.request_body.get("sessionId")) and answer.completion_status == "failed"
                 and str(answer.error or "").startswith("REMOTE_RESPONSE."))
 
-    def _ask_once(self, case: CaseContract, run_context: RunContext) -> AgentAnswer:
+    def _ask_once(self, case: CaseContract, run_context: RunContext, *, on_request_start=None) -> AgentAnswer:
         answer = AgentAnswer(case_id=case.case_id, question=case.question, http_url=self.url,
                              http_status=0, completion_status="unknown")
         body = dict(self.payload)
@@ -245,6 +250,10 @@ class StreamAgentClient:
         try:
             timeouts = httpx.Timeout(self.read_timeout, read=self.headers_timeout, connect=15).as_dict()
             with httpx.Client(transport=self.transport, follow_redirects=False, trust_env=self.trust_env) as client:
+                started = time.perf_counter()
+                timings["started_at"] = datetime.now(timezone.utc).isoformat()
+                if on_request_start:
+                    on_request_start(timings["started_at"], started)
                 with client.stream("POST", self.url, json=body, headers=headers, extensions={"timeout": timeouts}) as response:
                     timings["headers_ms"] = elapsed()
                     # HTTPX reads the body lazily using the same request timeout extension.
@@ -295,6 +304,9 @@ class StreamAgentClient:
                         counts[kind] += 1
                         if len(events) < 2000:
                             events.append({"type": kind, "elapsed_ms": elapsed()})
+                        if kind == PERFORMANCE_EVENT:
+                            recorder.add(kind, elapsed(), payload)
+                            continue
                         if kind == "response.output_item.done":
                             item = payload.get("item") or {}
                             if isinstance(item, dict) and item.get("type"):
@@ -383,7 +395,8 @@ class StreamAgentClient:
                                     "error": answer.error,
                                     # 过程明细由 repository 单独落 process.json，不进 agent_answer.json
                                     "process": recorder.items(),
-                                    "process_truncated": recorder.truncated}
+                                    "process_truncated": recorder.truncated,
+                                    "performance_truncated": recorder.performance_truncated}
             if self.on_session_created and self.session_id:
                 answer.response_body["session_id"] = self.session_id
             if remote_error:

@@ -27,6 +27,14 @@ function compactDuration(ms) {
   return (value / 1000).toFixed(value >= 10000 ? 1 : 2) + "秒";
 }
 
+function traceDuration(ms) {
+  if (ms == null || !Number.isFinite(ms) || ms < 0) return "未记录";
+  if (ms === 0) return "0秒";
+  const tenths = Math.round(ms / 100);
+  if (tenths < 600) return compactDuration(ms);
+  return `${Math.floor(tenths / 600)}分${((tenths % 600) / 10).toFixed(1)}秒`;
+}
+
 function metricValue(value, empty = "暂无可评估题") {
   return value === null || value === undefined ? empty : pct(value);
 }
@@ -766,9 +774,18 @@ function renderRunProgress(progress, status) {
   }
   const done = Number(progress.done) || 0;
   const ratio = Math.max(0, Math.min(100, Math.round(done / total * 100)));
+  const phases = {preparing: "准备问数", sql: "SQL 核对", evaluating: "整理与评测"};
+  const active = (progress.active_cases || []).map(item => {
+    const label = item.phase === "asking"
+      ? `${localTime(item.ask_started_at)} 开始问数（北京时间） · 已用 ${traceDuration(item.ask_elapsed_ms)}`
+      : phases[item.phase];
+    return `<li><strong>${escapeHtml(item.case_id)}</strong> · ${escapeHtml(label || "执行中")}</li>`;
+  });
+  const pending = done >= total ? "正在汇总评测" : "等待问数开始";
   box.hidden = false;
   box.innerHTML = `<div class="progress-head"><strong>执行进度 ${done} / ${total}</strong><span>${ratio}%</span></div>
-    <div class="progress-bar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${ratio}"><i style="width:${ratio}%"></i></div>`;
+    <div class="progress-bar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${ratio}"><i style="width:${ratio}%"></i></div>
+    ${active.length ? `<ul class="progress-cases">${active.join("")}</ul>` : `<p class="progress-cases">${pending}</p>`}`;
 }
 
 function renderDiagnostics(metrics) {
@@ -869,7 +886,7 @@ function agentOverview(result, timing, process) {
 function legacyEvents(resp) {
   const events = Array.isArray(resp.events) ? resp.events : [];
   if (!events.length) return '<p class="empty">本题没有记录到事件。</p>';
-  const rows = events.slice(0, 80).map(event => `<tr><td>${compactDuration(event.elapsed_ms)}</td><td>${escapeHtml(event.type || "")}</td></tr>`).join("");
+  const rows = events.slice(0, 80).map(event => `<tr><td>${traceDuration(event.elapsed_ms)}</td><td>${escapeHtml(event.type || "")}</td></tr>`).join("");
   return `<p class="note">本题产生于过程采集上线前，只记录了事件类型与时刻，没有工具调用、参数和返回内容。重新跑一批即可看到完整执行时间轴。</p>
     <table class="caliber-table"><thead><tr><th>时刻</th><th>事件</th></tr></thead><tbody>${rows}</tbody></table>`;
 }
@@ -930,12 +947,13 @@ function processReviewPanel(review, hasProcess, narrative) {
 }
 
 function timelineEntry(entry) {
-  const t = entry.t_ms == null ? "—" : compactDuration(entry.t_ms);
+  const time = entry.timing || {};
+  const t = `开始累计 ${traceDuration(time.started_ms)} · 本段耗时 ${traceDuration(time.duration_ms)} · 结束累计 ${traceDuration(time.finished_ms)}`;
   if (entry.kind === "thought") {
-    return `<li class="proc-item proc-thought"><div class="proc-head"><span class="proc-t">${t}</span><span class="proc-kind">推理</span></div><p>${escapeHtml(entry.text || "")}</p></li>`;
+    return `<li class="proc-item proc-thought"><div class="proc-head"><span class="proc-kind">推理</span></div><div class="proc-t">事件累计 ${traceDuration(time.started_ms)}</div><p>${escapeHtml(entry.text || "")}</p></li>`;
   }
   if (entry.kind === "note") {
-    return `<li class="proc-item proc-note"><div class="proc-head"><span class="proc-t">${t}</span><span class="proc-kind">叙述</span></div><p>${escapeHtml(entry.text || "")}</p></li>`;
+    return `<li class="proc-item proc-note"><div class="proc-head"><span class="proc-kind">叙述</span></div><div class="proc-t">事件累计 ${traceDuration(time.started_ms)}</div><p>${escapeHtml(entry.text || "")}</p></li>`;
   }
   const step = entry.step || {};
   const status = String(step.status || "pending");
@@ -946,7 +964,6 @@ function timelineEntry(entry) {
     : "";
   const meta = [
     step.rows != null ? `${step.rows} 行` : "",
-    step.latency_ms != null ? compactDuration(step.latency_ms) : "",
     step.exit_reason ? String(step.exit_reason) : "",
   ].filter(Boolean).join(" · ");
   const blocks = [];
@@ -954,7 +971,8 @@ function timelineEntry(entry) {
   if (step.command) blocks.push(`<details><summary>查看命令</summary><pre>${escapeHtml(step.command)}</pre></details>`);
   if (step.excerpt) blocks.push(`<div class="proc-line"><span class="proc-key">输出摘录</span>${escapeHtml(step.excerpt)}</div>`);
   return `<li class="proc-item proc-step proc-status-${escapeHtml(status)}">
-    <div class="proc-head"><span class="proc-t">${t}</span><span class="proc-kind">${escapeHtml(stepTypeLabels[step.type] || "工具")}</span><strong>${escapeHtml(title)}</strong><span class="proc-badge">${escapeHtml(stepStatusLabels[status] || status)}</span>${meta ? `<span class="proc-meta">${escapeHtml(meta)}</span>` : ""}</div>
+    <div class="proc-head"><span class="proc-kind">${escapeHtml(stepTypeLabels[step.type] || "工具")}</span><strong>${escapeHtml(title)}</strong><span class="proc-badge">${escapeHtml(stepStatusLabels[status] || status)}</span>${meta ? `<span class="proc-meta">${escapeHtml(meta)}</span>` : ""}</div>
+    <div class="proc-t">${t}</div>
     ${blocks.join("")}
   </li>`;
 }
@@ -969,7 +987,29 @@ function processTimeline(process) {
   const limit = 120;
   const items = timeline.slice(0, limit).map(timelineEntry).join("");
   const more = timeline.length > limit ? `<p class="note">仅显示前 ${limit} 条，共 ${timeline.length} 条；完整轨迹见本题目录下的 trace.jsonl。</p>` : "";
-  return `<ol class="proc-timeline">${items}</ol>${more}`;
+  const covered = process.tool_covered_ms == null ? "" : ` · 工具区间累计占用 ${traceDuration(process.tool_covered_ms)}（重叠按一次计）`;
+  return `<p class="note">累计时间从本次问数发出起算${covered}</p><ol class="proc-timeline">${items}</ol>${more}`;
+}
+
+function performanceTrace(performance) {
+  if (!performance) return '<p class="note">未记录执行器分段事件。</p>';
+  const stages = (performance.stages || []).map(stage => `<li>${escapeHtml(stage.label)} · ${stage.count} 次 · 累计占用 ${traceDuration(stage.total_covered_ms)}</li>`).join("");
+  const events = performance.events || [];
+  const sectionRows = (performance.sections || []).map(section => `<tr><td>${escapeHtml(section.section)}</td><td>${section.planned_commands ?? "未记录"}</td><td>${section.invokes}</td><td>${section.pages}</td><td>${section.retries}</td><td>${traceDuration(section.duration_ms)}</td><td>${escapeHtml(section.status_label)}</td><td>${section.evidence_reused == null ? "未记录" : (section.evidence_reused ? "是" : "否")}</td></tr>`).join("");
+  const sections = sectionRows ? `<div class="proc-table-scroll" tabindex="0" role="region" aria-label="章节取证统计"><table><thead><tr><th>章节</th><th>计划命令</th><th>Invoke</th><th>成功页数</th><th>重试</th><th>取证耗时</th><th>数据状态</th><th>复用证据</th></tr></thead><tbody>${sectionRows}</tbody></table></div>` : "";
+  const rows = events.slice(0, 120).map(event => {
+    const info = [event.command_code, event.section, event.metric_id, `尝试 ${event.attempt}`,
+      event.page_no == null ? "" : `页码 ${event.page_no}`, event.retry_reason,
+      event.planned_commands == null ? "" : `计划 ${event.planned_commands} 条`,
+      event.evidence_reused == null ? "" : (event.evidence_reused ? "复用证据" : "未复用证据"),
+      event.requested_period ? `请求期 ${event.requested_period}` : "",
+      event.actual_period ? `实际期 ${event.actual_period}` : ""].filter(Boolean).join(" · ");
+    return `<tr><td>${escapeHtml(event.label)}</td><td>${traceDuration(event.started_ms)}</td><td>${traceDuration(event.duration_ms)}</td><td>${traceDuration(event.finished_ms)}</td><td>${escapeHtml(event.status_label)}</td><td>${escapeHtml(info)}</td></tr>`;
+  }).join("");
+  const note = performance.truncated ? '<p class="note">执行器事件达到采集上限，统计仅覆盖已记录事件。</p>' : "";
+  return `<details><summary>执行器分段计时（${events.length} 条）</summary><p class="note">累计时间从执行器请求起算，同阶段重叠区间按一次计。</p>${note}
+    <ul>${stages}</ul>${sections}<div class="proc-table-scroll" tabindex="0" role="region" aria-label="执行器计时明细"><table><thead><tr><th>阶段</th><th>开始累计</th><th>本段耗时</th><th>结束累计</th><th>状态</th><th>调用信息</th></tr></thead><tbody>${rows}</tbody></table></div>
+    ${events.length > 120 ? '<p class="note">展示前 120 条，完整采集结果见 trace.jsonl。</p>' : ""}</details>`;
 }
 
 async function renderCaseTable(runId) {
@@ -1256,7 +1296,7 @@ async function renderCase() {
     <section class="proc-part">
       <h3 class="proc-part-title">一、智能体执行</h3>
       <div class="proc-block"><h4>1. 智能体运行概览</h4>${agentOverview(result, timing, process)}</div>
-      <div class="proc-block"><h4>2. 执行时间轴</h4>${process ? processTimeline(process) : legacyEvents(resp)}</div>
+      <div class="proc-block"><h4>2. 执行时间轴</h4>${process ? processTimeline(process) : legacyEvents(resp)}${performanceTrace(process?.performance)}</div>
       <div class="proc-block"><h4>3. 执行结果</h4>${executionResult(result, resp, logs)}</div>
       <div class="proc-block"><h4>4. 过程评测</h4>${processReviewPanel(review, Boolean(process), process && process.narrative)}</div>
     </section>

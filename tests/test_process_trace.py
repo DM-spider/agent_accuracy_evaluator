@@ -3,6 +3,7 @@
 import json
 
 from evaluator.models import AgentAnswer
+from evaluator.performance_trace import PERFORMANCE_EVENT
 from evaluator.process_trace import TraceRecorder, build_process, parse_cli_invocations
 
 
@@ -125,3 +126,41 @@ def test_recorder_redacts_secret_and_caps_items():
         recorder.add("message", index, {"type": "message"})
     assert len(recorder.items()) == MAX_ITEMS
     assert recorder.truncated is True
+
+
+def test_timeline_reports_offsets_and_merges_parallel_tools():
+    process = build_process(_answer([
+        _call("first", call_id="a", t_ms=0), _call("second", call_id="b", t_ms=35),
+        _output("ok", call_id="a", t_ms=80), _output("ok", call_id="b", t_ms=100),
+        _call("pending", call_id="c", t_ms=110), _output("ok", call_id="missing", t_ms=120),
+    ]))
+    assert process["tool_covered_ms"] == 100
+    assert [row["timing"] for row in process["timeline"]] == [
+        {"started_ms": 0, "duration_ms": 80, "finished_ms": 80},
+        {"started_ms": 35, "duration_ms": 65, "finished_ms": 100},
+        {"started_ms": 110, "duration_ms": None, "finished_ms": None},
+        {"started_ms": None, "duration_ms": None, "finished_ms": 120},
+    ]
+
+
+def test_performance_trace_validates_and_summarizes_report_section():
+    event = dict(request_id="a" * 32, trace_id="b" * 32, stage="invoke", command_code="month_diff_rate",
+                 request_fingerprint="c" * 64, section="production_sales_gap", status="ok", duration_ms=20,
+                 attempt=1, page_no=0, started_ms=10, password="do-not-retain", response={"rows": ["private"]})
+    recorder = TraceRecorder("login-secret")
+    recorder.add(PERFORMANCE_EVENT, 45, event)
+    recorder.add(PERFORMANCE_EVENT, 50, dict(event, attempt=2, started_ms=20, retry_reason="remote_error"))
+    recorder.add(PERFORMANCE_EVENT, 53, dict(event, duration_ms=float("nan")))
+    recorder.add(PERFORMANCE_EVENT, 56, dict(event, command_code="login-secret"))
+    recorder.add(PERFORMANCE_EVENT, 57, dict(event, stage="authority", started_ms=None, page_no=None))
+    recorder.add(PERFORMANCE_EVENT, 60, dict(event, stage="report_section", planned_commands=1,
+                                             evidence_reused=False, started_ms=0, duration_ms=50))
+    raw = json.dumps(recorder.items())
+    assert all(secret not in raw for secret in ("password", "do-not-retain", "private", "login-secret"))
+    performance = build_process(_answer(recorder.items()))["performance"]
+    assert len(performance["events"]) == 4
+    stages = {row["stage"]: row for row in performance["stages"]}
+    assert stages["invoke"]["total_covered_ms"] == 30
+    assert stages["authority"]["total_covered_ms"] is None
+    section, = performance["sections"]
+    assert (section["invokes"], section["pages"], section["retries"], section["planned_commands"]) == (2, 1, 1, 1)

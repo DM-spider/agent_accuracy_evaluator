@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone, timedelta
 from typing import Any, Dict, List, Optional, Sequence
@@ -11,6 +12,7 @@ from evaluator.answer_context import align_answer, params_for_period
 from evaluator.adhoc import is_adhoc_case
 from evaluator.llm_evidence import DEFAULT_MAX_INPUT_CHARS, build_evaluation_evidence
 from evaluator.llm_evaluation import apply_reconciliation, unevaluable_artifact, validate_numeric_differences
+from evaluator.performance_trace import retain_earlier_performance
 from evaluator.reconcile import reconcile
 from evaluator.process_trace import build_process
 from evaluator.models import (
@@ -29,6 +31,7 @@ from evaluator.report_evaluation import check, clarification_reply, evaluate_rep
 from evaluator.run_context import params_for_resolver, template_params, ym_shift
 from evaluator.scorer import VERDICT_TO_STATUS, result_from_llm_evaluation, score_case, score_run
 from evaluator.sql_executor import SqlExecutor
+from evaluator.stream_client import StreamAgentClient
 from evaluator.watermark import capture_watermark, tables_in_sql, watermark_changed
 
 
@@ -43,6 +46,7 @@ def _agent_raw(answer: Optional[AgentAnswer]) -> Optional[Dict[str, Any]]:
     response = dict(answer.response_body or {})
     response.pop("process", None)
     response.pop("process_truncated", None)
+    response.pop("performance_truncated", None)
     return {
         "http": {
             "method": "POST",
@@ -167,6 +171,7 @@ class Orchestrator:
                 "current_question": None,
                 "queue": [c.case_id for c in selected],
                 "finished": [],
+                "active_cases": {},
                 "sequential": bool(getattr(self.agent_client, "sequential", False)),
             }
         results: List[CaseResult] = []
@@ -217,6 +222,8 @@ class Orchestrator:
             summary.status = RunStatus.INTERRUPTED
             summary.finished_at = _now()
             self.repo.update_run(summary)
+            with self._lock:
+                self.progress[run_context.run_id].update(status="INTERRUPTED", active_cases={})
             raise
         order = {c.case_id: i for i, c in enumerate(selected)}
         results.sort(key=lambda r: order.get(r.case_id, 999))
@@ -256,10 +263,19 @@ class Orchestrator:
     def get_progress(self, run_id: str) -> Dict[str, Any]:
         with self._lock:
             payload = dict(self.progress.get(run_id) or {})
+            active = payload.pop("active_cases", {})
+            now = time.perf_counter()
+            payload["active_cases"] = [
+                {"case_id": case_id, "phase": phase, "ask_started_at": started_at,
+                 "ask_elapsed_ms": round((now - started) * 1000) if started is not None else None}
+                for case_id, (phase, started_at, started) in active.items()
+            ]
         queue = list(payload.get("queue") or [])
         finished = list(payload.get("finished") or [])
         current = payload.get("current")
-        payload["pending"] = [case_id for case_id in queue if case_id not in finished and case_id != current]
+        active_ids = {item["case_id"] for item in payload["active_cases"]}
+        payload["pending"] = [case_id for case_id in queue
+                              if case_id not in finished and case_id not in active_ids and case_id != current]
         if current and payload.get("current_question") is None:
             contract = self.contracts_by_id.get(current)
             payload["current_question"] = contract.question if contract else None
@@ -322,7 +338,37 @@ class Orchestrator:
             ), reconciliation, answer_text=answer_text), False
         return apply_reconciliation(contract, validate_numeric_differences(contract, artifact), reconciliation, answer_text=answer_text), False
 
+    def _set_case_phase(self, run_context, contract, phase, started_at=None, started=None):
+        with self._lock:
+            progress = self.progress.get(run_context.run_id)
+            if progress and progress["status"] == "RUNNING":
+                progress["active_cases"][contract.case_id] = (phase, started_at, started)
+
+    def _ask_agent(self, contract, run_context):
+        def on_request_start(started_at, started):
+            self._set_case_phase(run_context, contract, "asking", started_at, started)
+
+        if self.agent_client is None:
+            return AgentAnswer(case_id=contract.case_id, question=contract.question, error="agent client missing")
+        try:
+            if isinstance(self.agent_client, StreamAgentClient):
+                return self.agent_client.ask(contract, run_context, on_request_start=on_request_start)
+            on_request_start(_now(), time.perf_counter())
+            return self.agent_client.ask(contract, run_context)
+        finally:
+            self._set_case_phase(run_context, contract, "evaluating")
+
     def _run_one(self, run_context: RunContext, contract: CaseContract, turn: int = 0) -> CaseResult:
+        self._set_case_phase(run_context, contract, "preparing")
+        try:
+            return self._evaluate_case(run_context, contract, turn)
+        finally:
+            with self._lock:
+                progress = self.progress.get(run_context.run_id)
+                if progress:
+                    progress.get("active_cases", {}).pop(contract.case_id, None)
+
+    def _evaluate_case(self, run_context: RunContext, contract: CaseContract, turn: int) -> CaseResult:
         if contract.report_spec:
             return self._run_report(run_context, contract, turn)
         logs: Dict[str, Any] = {"retries": 0, "exceptions": []}
@@ -352,9 +398,7 @@ class Orchestrator:
             if self.enable_watermark and self.sql_executor:
                 before = capture_watermark(self.sql_executor, tables, self.timestamp_columns)
 
-            agent_answer = self.agent_client.ask(contract, run_context) if self.agent_client else AgentAnswer(
-                case_id=contract.case_id, question=contract.question, error="agent client missing"
-            )
+            agent_answer = self._ask_agent(contract, run_context)
             agent_failed = bool(agent_answer.error or agent_answer.completion_status != "completed")
             extract_text = agent_answer.text or ""
             if agent_failed:
@@ -372,6 +416,7 @@ class Orchestrator:
                 else:
                     alignment["executed_params"] = params
             if self.sql_executor is not None and self.sql_executor.connect is not None:
+                self._set_case_phase(run_context, contract, "sql")
                 sql_snapshot = self.sql_executor.query(contract.sql_template, params)
                 alignment["sql_attempts"] = [{"params": params, "status": "error" if sql_snapshot.error else "empty" if _empty_sql(contract, sql_snapshot) else "ok", "row_count": sql_snapshot.row_count}]
                 sql_snapshot, params = _fallback_sql(
@@ -392,6 +437,7 @@ class Orchestrator:
             logs["exceptions"].append(type(exc).__name__)
             result = score_case(contract, not_scored_reason="SQL_FAIL")
             return self._save_result(run_context, result, agent_answer, sql_snapshot, logs, alignment, turn)
+        self._set_case_phase(run_context, contract, "evaluating")
         if agent_answer and (agent_answer.error or agent_answer.completion_status != "completed"):
             result = score_case(contract, not_scored_reason="AGENT_FAIL")
             return self._save_result(run_context, result, agent_answer, sql_snapshot, logs, alignment, turn)
@@ -463,14 +509,15 @@ class Orchestrator:
                     or ((prior_evaluation.get("dimensions") or {}).get("body") or {}).get("status") != "MATCH"):
                 return self._skip_report(run_context, contract, turn, "REPORT_SOURCE_UNAVAILABLE",
                                          "前置专项尚无经核验的正文，本题未发送。")
-        answer = self.agent_client.ask(contract, run_context)
+        answer = self._ask_agent(contract, run_context)
         evaluation, clarification = evaluate_report(self.llm_evaluator, contract, run_context, answer, source)
         if clarification and evaluation["dimensions"]["body"]["status"] != "MATCH":
             reply = clarification_reply(clarification, spec, run_context, answer.text)
             if reply:
                 first_answer = answer
                 followup = contract.model_copy(update={"question": reply})
-                answer = self.agent_client.ask(followup, run_context)
+                answer = self._ask_agent(followup, run_context)
+                retain_earlier_performance(first_answer.response_body, answer.response_body)
                 evaluation, _ = evaluate_report(
                     self.llm_evaluator, contract, run_context, answer, source,
                     first_answer=first_answer, resolve_clarification=False,

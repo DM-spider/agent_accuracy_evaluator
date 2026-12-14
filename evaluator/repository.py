@@ -10,6 +10,7 @@ from typing import Any, Dict, List, Optional
 
 from evaluator.models import CaseResult, LlmEvaluationArtifact, RunSummary
 from evaluator.paths import db_path as default_db_path, ensure_runtime, runs_dir as default_runs_dir
+from evaluator.process_trace import add_timeline_timing
 
 
 def process_for_disk(payload: Dict[str, Any]) -> Dict[str, Any]:
@@ -426,6 +427,8 @@ class Repository:
                 payload = json.loads(path.read_text(encoding="utf-8"))
                 if name == "llm_evaluation.json" and isinstance(payload, dict):
                     payload.pop("raw_response", None)
+                if name == "process.json" and isinstance(payload, dict) and "tool_covered_ms" not in payload:
+                    add_timeline_timing(payload)
                 detail[key] = payload
         with self._connect() as conn:
             note = conn.execute(
