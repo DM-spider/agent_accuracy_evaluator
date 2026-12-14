@@ -4,6 +4,17 @@ from __future__ import annotations
 import json
 from collections import Counter
 from pathlib import Path
+from evaluator.dual_evaluation import (
+    DUAL_A_WIN,
+    DUAL_B_WIN,
+    DUAL_BOTH_POOR,
+    DUAL_CONSISTENCY_LEVELS,
+    DUAL_DIMENSIONS,
+    DUAL_TIE_CONSISTENT,
+    DUAL_UNEVALUABLE,
+    DUAL_VERDICTS,
+    dual_case_judgment,
+)
 from evaluator.models import CaseContract
 from evaluator.report_evaluation import CHECK_LABELS
 from evaluator.verdict import (
@@ -43,11 +54,161 @@ def _contracts_for_run(repo, run_id, contracts):
 def _case_detail(repo, run_id, case):
     detail = dict(case)
     case_dir = Path(repo.runs_dir) / run_id / "cases" / case["case_id"]
-    for name in ("agent_answer.json", "llm_evaluation.json", "report_evaluation.json"):
+    for name in ("agent_answer.json", "agent_b_answer.json", "llm_evaluation.json",
+                 "report_evaluation.json", "dual_evaluation.json", "result.json"):
         path = case_dir / name
         if path.exists():
             detail[name.removesuffix(".json")] = json.loads(path.read_text(encoding="utf-8"))
     return detail
+
+
+def _average(values):
+    measured = [v for v in values if v is not None and v > 0]
+    return round(sum(measured) / len(measured), 2) if measured else None
+
+
+def _side_completed(status, answer_payload):
+    if status in {"failed", "timeout", "uncertain", "not_sent", "cancelled", "interrupted", "unknown"}:
+        return False
+    if answer_payload is not None:
+        return bool(str(answer_payload.get("text") or "").strip())
+    return status == "completed"
+
+
+def _dual_dimension_counts(judgments):
+    metrics = {}
+    for key, label in DUAL_DIMENSIONS.items():
+        metrics[key] = {
+            "matched": 0,
+            "partial": 0,
+            "mismatched": 0,
+            "evaluable": 0,
+            "rate": None,
+            "a_win": 0,
+            "b_win": 0,
+            "label": label,
+        }
+    for judgment in judgments:
+        dimensions = judgment.get("dimensions") or {}
+        for key in DUAL_DIMENSIONS:
+            entry = dimensions.get(key) or {}
+            status = entry.get("status")
+            winner = entry.get("winner")
+            bucket = metrics[key]
+            if status == "MATCH":
+                bucket["matched"] += 1
+            elif status == "PARTIAL":
+                bucket["partial"] += 1
+            elif status == "MISMATCH":
+                bucket["mismatched"] += 1
+            if winner == "A":
+                bucket["a_win"] += 1
+            elif winner == "B":
+                bucket["b_win"] += 1
+    for bucket in metrics.values():
+        evaluable = bucket["matched"] + bucket["partial"] + bucket["mismatched"]
+        bucket["evaluable"] = evaluable
+        bucket["rate"] = _ratio(bucket["matched"], evaluable)
+    return metrics
+
+
+def _dual_evaluation_metrics(repo, run_id, cases, details, contract_map, run_info):
+    summary = (run_info or {}).get("summary") or {}
+    agent_a_name = summary.get("agent_name") or (run_info or {}).get("agent_name") or "智能体 A"
+    agent_b_name = summary.get("secondary_agent_name") or (run_info or {}).get("secondary_agent_name") or "智能体 B"
+
+    a_completed = b_completed = both_completed = evaluable = 0
+    winner_counts = {verdict: 0 for verdict in DUAL_VERDICTS}
+    consistency_counts = {level: 0 for level in DUAL_CONSISTENCY_LEVELS}
+    latencies_a = []
+    latencies_b = []
+    case_judgments = {}
+
+    for case, detail in zip(cases, details):
+        res_payload = detail.get("result") or {}
+        status_a = case.get("completion_status") or res_payload.get("completion_status")
+        status_b = case.get("agent_b_completion_status") or res_payload.get("agent_b_completion_status")
+        side_a_ok = _side_completed(status_a, detail.get("agent_answer"))
+        side_b_ok = _side_completed(status_b, detail.get("agent_b_answer"))
+        both_ok = side_a_ok and side_b_ok
+
+        a_completed += int(side_a_ok)
+        b_completed += int(side_b_ok)
+        both_completed += int(both_ok)
+
+        lat_a = case.get("agent_latency_ms") if case.get("agent_latency_ms") is not None else res_payload.get("agent_latency_ms")
+        lat_b = case.get("agent_b_latency_ms") if case.get("agent_b_latency_ms") is not None else res_payload.get("agent_b_latency_ms")
+        if lat_a:
+            latencies_a.append(lat_a)
+        if lat_b:
+            latencies_b.append(lat_b)
+
+        manual = case.get("manual_verdict") or (detail.get("review") or {}).get("verdict")
+        judgment = dual_case_judgment(
+            detail.get("dual_evaluation"),
+            manual_verdict=manual,
+            agent_a_completed=side_a_ok,
+            agent_b_completed=side_b_ok,
+        )
+        judgment["generated"] = both_ok
+        contract = contract_map.get(case["case_id"])
+        judgment["scene_big"] = (contract.scene_big if contract else "") or case.get("scene_big") or ""
+        case_judgments[case["case_id"]] = judgment
+
+        winner_counts[judgment["final_verdict"]] = winner_counts.get(judgment["final_verdict"], 0) + 1
+        consistency = judgment.get("consistency") or "UNKNOWN"
+        consistency_counts[consistency] = consistency_counts.get(consistency, 0) + 1
+        evaluable += int(judgment["evaluable"])
+
+    total = len(cases)
+    planned = _planned_question_count(repo, run_id)
+    denominator = planned if planned else total
+    consistency_known = (
+        consistency_counts["CONSISTENT"]
+        + consistency_counts["PARTIALLY_CONSISTENT"]
+        + consistency_counts["INCONSISTENT"]
+    )
+    dimensions = _dual_dimension_counts(case_judgments.values())
+
+    metrics = {
+        "run_mode": "dual_agent",
+        "total_questions": denominator,
+        "planned_questions": denominator,
+        "threshold": None,
+        "final": {
+            "generated_questions": both_completed,
+            "pass_rate": _ratio(both_completed, denominator),
+            "statuses": {verdict: winner_counts[verdict] for verdict in DUAL_VERDICTS},
+        },
+        "dual": {
+            "agent_a_name": agent_a_name,
+            "agent_b_name": agent_b_name,
+            "a_completed": a_completed,
+            "b_completed": b_completed,
+            "both_completed": both_completed,
+            "both_completed_rate": _ratio(both_completed, denominator),
+            "winner_counts": {verdict: winner_counts[verdict] for verdict in DUAL_VERDICTS},
+            "a_win_rate": _ratio(winner_counts[DUAL_A_WIN], evaluable),
+            "b_win_rate": _ratio(winner_counts[DUAL_B_WIN], evaluable),
+            "tie_rate": _ratio(winner_counts[DUAL_TIE_CONSISTENT], evaluable),
+            "both_poor_rate": _ratio(winner_counts[DUAL_BOTH_POOR], evaluable),
+            "consistency_counts": {level: consistency_counts[level] for level in DUAL_CONSISTENCY_LEVELS},
+            "consistency_rate": _ratio(consistency_counts["CONSISTENT"], consistency_known),
+            "evaluable_questions": evaluable,
+            "avg_latency_a_ms": _average(latencies_a),
+            "avg_latency_b_ms": _average(latencies_b),
+        },
+        "assessability": {
+            "evaluable_questions": evaluable,
+            "rate": _ratio(evaluable, total),
+            "unevaluable_questions": winner_counts[DUAL_UNEVALUABLE],
+        },
+        "dimension_metrics": dimensions,
+        "case_judgments": case_judgments,
+    }
+    metrics["category_pass_rate"] = _category_pass_rate(cases, case_judgments)
+    metrics["headline"] = headline_from_metrics(metrics)
+    return metrics
 
 
 def _planned_question_count(repo, run_id):
@@ -64,13 +225,25 @@ def _planned_question_count(repo, run_id):
 def run_evaluation_metrics(repo, run_id, contracts):
     cases = repo.list_cases(run_id)
     contract_map = _contracts_for_run(repo, run_id, contracts)
+    run_info = repo.get_run(run_id) if hasattr(repo, "get_run") else None
+    details = [_case_detail(repo, run_id, case) for case in cases]
+    dual_run = (
+        ((run_info or {}).get("summary") or {}).get("run_mode") == "dual_agent"
+        or (run_info or {}).get("run_mode") == "dual_agent"
+        or any(
+            detail.get("dual_evaluation") is not None or detail.get("agent_b_answer") is not None
+            for detail in details
+        )
+    )
+    if dual_run:
+        return _dual_evaluation_metrics(repo, run_id, cases, details, contract_map, run_info)
+
     report_run = any(contract.report_spec for contract in contract_map.values())
     generated = qualified = evaluable = 0
     verdict_counts = {QUALIFIED: 0, PARTIAL: 0, UNQUALIFIED: 0, UNEVALUABLE: 0}
     case_judgments = {}
 
-    for case in cases:
-        detail = _case_detail(repo, run_id, case)
+    for case, detail in zip(cases, details):
         produced = case.get("completion_status") == "completed" if report_run else agent_produced_result(case, detail)
         generated += int(produced)
         manual = case.get("manual_verdict") or (detail.get("review") or {}).get("verdict")
