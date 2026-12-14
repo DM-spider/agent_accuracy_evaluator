@@ -11,13 +11,25 @@
     <div class="brand">漏损问数核验台 <small>Numeric Audit Bench</small></div>
     <nav class="nav">
       <button class="btn" id="new-run" disabled>新建测评</button>
+      <span class="new-run-hint" id="new-run-hint" role="status" aria-live="polite"></span>
     </nav>
   </header>
   <main class="page" data-page="index">
     <h1>历史测评批次</h1>
     <p class="muted">支持「智能体 vs SQL 核验」「双智能体对比（A vs B）」「智能体输出报告」三种评测模式；由评估 LLM 自动给出总体结论，人工平反优先。</p>
-    <div id="health" class="card" style="margin:16px 0"></div>
+    <div class="mode-switch home-mode-switch" id="home-mode-switch" role="radiogroup" aria-label="评测模式">
+      <button type="button" class="mode-seg is-active" data-home-mode="sql_benchmark" role="radio" aria-checked="true">智能体 vs SQL 核验</button>
+      <button type="button" class="mode-seg" data-home-mode="dual_agent" role="radio" aria-checked="false">双智能体对比（A vs B）</button>
+      <button type="button" class="mode-seg" data-home-mode="report" role="radio" aria-checked="false">智能体输出报告</button>
+    </div>
+    <div id="health" class="health-strip" style="margin:16px 0"></div>
     <div class="platform-controls">
+      <div class="single-slot-bar" id="single-slot-switch" role="radiogroup" aria-label="被测平台">
+        <span class="single-slot-label">被测平台</span>
+        <button type="button" class="mode-seg is-active" data-single-slot="primary" role="radio" aria-checked="true">智能体 A（漏损工作台）</button>
+        <button type="button" class="mode-seg" data-single-slot="secondary" role="radio" aria-checked="false">智能体 B（通用工作空间）</button>
+      </div>
+      <p class="platform-note" id="single-slot-hint" hidden></p>
       <div class="platform-grid" id="platform-grid">
         <section class="platform-card platform-card-a" id="platform-card-primary">
           <div class="platform-card-head">
@@ -64,6 +76,7 @@
           </form>
           <div class="nav platform-status-row">
             <span id="platform-status" role="status" aria-atomic="true">正在检查真实接口</span>
+            <button class="btn ghost" id="resume-platform-session" type="button" hidden>继续上次会话</button>
             <button class="btn ghost" id="new-platform-session" type="button" hidden>新建测试会话</button>
             <a class="btn ghost" id="open-workbench-session" target="_blank" rel="noopener" hidden>在工作台打开（需同账号）</a>
             <button class="btn ghost" id="workbench-logout" type="button" hidden>切换账号</button>
@@ -132,6 +145,7 @@
           </div>
           <div class="nav platform-status-row">
             <span id="platform-status-secondary" role="status" aria-atomic="true">正在检查真实接口</span>
+            <button class="btn ghost" id="resume-platform-session-secondary" type="button" hidden>继续上次会话</button>
             <button class="btn ghost" id="new-platform-session-secondary" type="button" hidden>新建测试会话</button>
             <a class="btn ghost" id="open-workbench-session-secondary" target="_blank" rel="noopener" hidden>在工作台打开（需同账号）</a>
             <button class="btn ghost" id="workbench-logout-secondary" type="button" hidden>切换账号</button>

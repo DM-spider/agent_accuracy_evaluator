@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import base64
 import json
+import logging
 import math
 import os
 import re
@@ -14,6 +15,9 @@ from pathlib import Path
 from urllib.parse import parse_qsl, urlsplit
 
 import httpx
+
+
+logger = logging.getLogger(__name__)
 
 
 WORKBENCH_ORIGIN = "https://ileak.sz-water.com.cn"
@@ -140,16 +144,18 @@ class SavedCredentialStore:
         if self.path is None:
             return
         payload = {"version": 1, "slots": dict(self._slots)}
-        temporary = self.path.with_name(self.path.name + ".tmp")
+        temporary = self.path.with_name(f".{self.path.name}.{secrets.token_hex(8)}.tmp")
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             encoded = json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
-            fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             with os.fdopen(fd, "wb") as handle:
                 handle.write(encoded)
-            os.chmod(temporary, 0o600)
+                handle.flush()
+                os.fsync(handle.fileno())
             os.replace(temporary, self.path)
-        except OSError:
+        except OSError as exc:
+            logger.warning("failed to persist saved workbench credentials: %s", type(exc).__name__)
             try:
                 temporary.unlink()
             except OSError:
@@ -259,6 +265,11 @@ def _credential(value):
             or any(not 33 <= ord(char) <= 126 or char == ";" for char in value)):
         return ""
     return value
+
+
+def _finite_timestamp(value):
+    return (isinstance(value, (int, float)) and not isinstance(value, bool)
+            and math.isfinite(float(value)) and float(value) > 0)
 
 
 def _organization_id(data):
@@ -417,7 +428,7 @@ class WorkbenchAuthorization:
         return key
 
     def _load_persisted(self):
-        """Restore sessions written by an earlier process; monotonic clocks are per-boot."""
+        """Restore sessions written by an earlier process,扣除离线流逝的墙钟时间。"""
         if self.sessions_path is None:
             return
         try:
@@ -427,6 +438,18 @@ class WorkbenchAuthorization:
         entries = payload.get("sessions") if isinstance(payload, dict) else None
         if not isinstance(entries, list):
             return
+        now_wall = time.time()
+        saved_at = payload.get("saved_at") if isinstance(payload, dict) else None
+        if not _finite_timestamp(saved_at):
+            # 兼容没有 saved_at 的旧文件：改用可信文件时间保守折算。
+            try:
+                saved_at = self.sessions_path.stat().st_mtime
+            except OSError:
+                return
+        if not _finite_timestamp(saved_at) or saved_at > now_wall + 300:
+            # 时间戳非法或明显来自未来（时钟回拨）时不恢复，要求重新登录。
+            return
+        elapsed = max(0.0, now_wall - float(saved_at))
         now = time.monotonic()
         restored = {}
         for item in entries:
@@ -436,8 +459,8 @@ class WorkbenchAuthorization:
             remaining = item.get("expires_in")
             data = item.get("identity")
             if (not isinstance(key, str) or not re.fullmatch(r"[A-Za-z0-9_-]{32,128}", key)
-                    or not isinstance(remaining, (int, float))
-                    or not 0 < remaining <= self.ttl_seconds
+                    or not _finite_timestamp(remaining)
+                    or not 0 < float(remaining) <= self.ttl_seconds
                     or not isinstance(data, dict)):
                 continue
             user_id = _identifier(data.get("user_id"))
@@ -447,7 +470,13 @@ class WorkbenchAuthorization:
             if (not user_id or not org_id or not credential
                     or any(credential in value for value in (user_id, org_id, account_name))):
                 continue
-            restored[key] = (now + float(remaining), WorkbenchIdentity(user_id, org_id, account_name, credential))
+            remaining_after_offline = float(remaining) - elapsed
+            if remaining_after_offline <= 0:
+                continue
+            restored[key] = (
+                now + remaining_after_offline,
+                WorkbenchIdentity(user_id, org_id, account_name, credential),
+            )
         with self._lock:
             self._sessions.update(restored)
 
@@ -472,16 +501,18 @@ class WorkbenchAuthorization:
                     if expiry > now
                 ]
             payload = {"version": 1, "saved_at": time.time(), "sessions": entries}
-            temporary = self.sessions_path.with_name(self.sessions_path.name + ".tmp")
+            temporary = self.sessions_path.with_name(f".{self.sessions_path.name}.{secrets.token_hex(8)}.tmp")
             try:
                 self.sessions_path.parent.mkdir(parents=True, exist_ok=True)
                 encoded = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-                fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
                 with os.fdopen(fd, "wb") as handle:
                     handle.write(encoded)
-                os.chmod(temporary, 0o600)
+                    handle.flush()
+                    os.fsync(handle.fileno())
                 os.replace(temporary, self.sessions_path)
-            except OSError:
+            except OSError as exc:
+                logger.warning("failed to persist workbench login sessions: %s", type(exc).__name__)
                 try:
                     temporary.unlink()
                 except OSError:

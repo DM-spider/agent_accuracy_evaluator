@@ -633,6 +633,7 @@ const platformSlots = {
       clearSaved: "workbench-clear-saved",
       remember: "workbench-remember",
       status: "platform-status",
+      resumeSession: "resume-platform-session",
       newSession: "new-platform-session",
       openWorkbench: "open-workbench-session",
       logout: "workbench-logout",
@@ -665,6 +666,7 @@ const platformSlots = {
       clearSaved: "workbench-clear-saved-secondary",
       remember: "workbench-remember-secondary",
       status: "platform-status-secondary",
+      resumeSession: "resume-platform-session-secondary",
       newSession: "new-platform-session-secondary",
       openWorkbench: "open-workbench-session-secondary",
       logout: "workbench-logout-secondary",
@@ -709,7 +711,13 @@ const slotUi = {
 let platformState = null;
 let platformBusy = false;
 let currentRunMode = "sql_benchmark";
+let currentSingleSlot = "primary";
 let agentBNameDirty = false;
+let agentANameDirty = false;
+let runSubmitting = false;
+let currentRunStatus = "";
+let caseTableRequestSeq = 0;
+const HOME_MODE_STORAGE_KEY = "evaluator.runMode";
 
 function slotEl(slot, key) {
   const id = platformSlots[slot]?.ids?.[key];
@@ -758,6 +766,145 @@ function isSlotReady(slot, platform = platformState) {
   if (!platform.enabled) return slot === "primary";
   const data = getSlotState(slot, platform);
   return Boolean(data && data.connected && data.selected_session && !data.blocked);
+}
+
+function slotConnected(slot, platform = platformState) {
+  if (!platform) return false;
+  if (!platform.enabled) return slot === "primary";
+  const data = getSlotState(slot, platform);
+  return Boolean(data && data.connected && !data.blocked);
+}
+
+function slotVisible(slot) {
+  if (!backendSupportsSlots()) return slot === "primary";
+  if (!platformState?.enabled || !platformState?.slots?.secondary) return slot === "primary";
+  if (currentRunMode === "dual_agent") return true;
+  if (currentRunMode === "report") return slot === "primary";
+  return slot === currentSingleSlot;
+}
+
+function activeEvaluationSlot() {
+  return currentRunMode === "report" ? "primary" : currentSingleSlot;
+}
+
+function autoAgentNameFor(slot) {
+  return slot === "secondary" ? defaultAgentBName() : "water-loss-agent";
+}
+
+function syncSingleAgentNameInput() {
+  const input = document.getElementById("agent-name");
+  if (!input || agentANameDirty) return;
+  input.value = autoAgentNameFor(activeEvaluationSlot());
+}
+
+function canOpenNewRun() {
+  if (!platformState || !platformStatusMatchesBackend(platformState)) return false;
+  if (!platformState.enabled) return true;
+  if (currentRunMode === "dual_agent") return slotConnected("primary") || slotConnected("secondary");
+  return slotConnected(activeEvaluationSlot());
+}
+
+function canSubmitRun() {
+  if (!platformState) return false;
+  if (!platformState.enabled) return true;
+  if (currentRunMode === "dual_agent") return slotConnected("primary") && slotConnected("secondary");
+  return slotConnected(activeEvaluationSlot());
+}
+
+function updateNewRunButton() {
+  const button = document.getElementById("new-run");
+  if (!button) return;
+  const hint = document.getElementById("new-run-hint");
+  const currentBackend = Boolean(platformState && platformStatusMatchesBackend(platformState));
+  const busy = platformBusy || slotUi.primary.busy || slotUi.secondary.busy || runSubmitting;
+  let enabled = false;
+  let message = "";
+  if (!platformState) {
+    message = "正在检查登录状态";
+  } else if (!currentBackend) {
+    message = "测评服务版本不一致，请重启服务";
+  } else if (platformState.active) {
+    message = "测评运行中，完成后再新建";
+  } else if (busy) {
+    message = "正在准备…";
+  } else if (canOpenNewRun()) {
+    enabled = true;
+  } else if (currentRunMode === "dual_agent") {
+    message = "请先登录平台 A 或 B 账号";
+  } else if (currentRunMode === "report") {
+    message = "请先登录平台 A 账号";
+  } else {
+    message = currentSingleSlot === "secondary" ? "请先登录平台 B 账号" : "请先登录平台 A 账号";
+  }
+  button.disabled = !enabled;
+  if (hint) {
+    hint.textContent = message;
+    hint.hidden = !message;
+  }
+}
+
+function updateModeSwitchUi() {
+  document.querySelectorAll("#home-mode-switch [data-home-mode]").forEach(btn => {
+    const active = btn.dataset.homeMode === currentRunMode;
+    btn.classList.toggle("is-active", active);
+    btn.setAttribute("aria-checked", String(active));
+  });
+  document.querySelectorAll("#run-mode-switch [data-run-mode]").forEach(btn => {
+    const active = btn.dataset.runMode === currentRunMode;
+    btn.classList.toggle("is-active", active);
+    btn.setAttribute("aria-checked", String(active));
+  });
+  const slotSwitch = document.getElementById("single-slot-switch");
+  const hint = document.getElementById("single-slot-hint");
+  const isDual = currentRunMode === "dual_agent";
+  const secondaryAvailable = Boolean(platformState?.enabled && platformState?.slots?.secondary);
+  if (slotSwitch) slotSwitch.hidden = isDual || currentRunMode === "report" || !secondaryAvailable;
+  if (hint) {
+    hint.hidden = currentRunMode !== "report";
+    hint.textContent = currentRunMode === "report" ? "报告评测使用漏损工作台（A）。" : "";
+  }
+  document.querySelectorAll("#single-slot-switch [data-single-slot]").forEach(btn => {
+    const active = btn.dataset.singleSlot === currentSingleSlot;
+    btn.classList.toggle("is-active", active);
+    btn.setAttribute("aria-checked", String(active));
+  });
+}
+
+async function ensureVisibleCaptchas() {
+  if (!platformState?.password_login_available) return;
+  const tasks = [];
+  for (const slot of ["primary", "secondary"]) {
+    if (!slotVisible(slot)) continue;
+    const data = getSlotState(slot);
+    const ui = slotUi[slot];
+    if (data && !data.connected && !ui.challengeId && !ui.captchaLoading) {
+      tasks.push(showSlotCaptcha(slot));
+    }
+  }
+  if (tasks.length) await Promise.all(tasks);
+}
+
+function persistRunMode(mode) {
+  try { localStorage.setItem(HOME_MODE_STORAGE_KEY, mode); } catch (error) {}
+}
+
+function restoreRunMode() {
+  try {
+    const stored = localStorage.getItem(HOME_MODE_STORAGE_KEY);
+    if (["sql_benchmark", "dual_agent", "report"].includes(stored)) return stored;
+  } catch (error) {}
+  return "sql_benchmark";
+}
+
+function resumeLatestSession(slot) {
+  const latest = getSlotState(slot)?.latest_session;
+  if (!latest?.ref) return;
+  sessionStorage.setItem(platformSlots[slot].sessionKey, latest.ref);
+  slotUi[slot].creationRequestId = null;
+  refreshPlatformStatus().catch(error => {
+    const errorBox = slotEl(slot, "error");
+    if (errorBox) errorBox.textContent = error.message;
+  });
 }
 
 function defaultAgentBName() {
@@ -830,9 +977,9 @@ function paintSecondaryTemplateUi() {
     if (ui.templatesLoading) {
       note.textContent = "正在拉取通用工作空间智能体列表…";
       note.hidden = false;
-    } else if (ui.templateChangedAfterSession && data?.selected_session) {
+    } else if (ui.templateChangedAfterSession) {
       const label = ui.selectedTemplateName || "默认通用对话（不指定模板）";
-      note.textContent = `已切换目标智能体为「${label}」，建议点击「新建测试会话」使新选择生效。`;
+      note.textContent = `已切换目标智能体为「${label}」，开始评测时将自动新建测试会话。`;
       note.hidden = false;
     } else {
       const activeTemplate = ui.templates.find(item => item.id === ui.selectedTemplateId);
@@ -853,7 +1000,7 @@ function paintSlotStatus(slot) {
     card.hidden = true;
     return;
   }
-  card.hidden = false;
+  card.hidden = !slotVisible(slot);
 
   const {enabled, active, password_login_available: passwordLoginAvailable} = platform;
   const currentBackend = platformStatusMatchesBackend(platform);
@@ -861,7 +1008,7 @@ function paintSlotStatus(slot) {
   const selected = data.selected_session || null;
   const blocked = Boolean(data.blocked || selected?.blocked);
   const pendingSessions = slotPendingSessions(data);
-  const busy = platformBusy || ui.busy;
+  const busy = platformBusy || ui.busy || runSubmitting;
 
   const titleEl = slotEl(slot, "title");
   if (titleEl && data.label) titleEl.textContent = data.label;
@@ -883,7 +1030,7 @@ function paintSlotStatus(slot) {
       badgeEl.textContent = "会话就绪";
       badgeEl.classList.add("is-ready");
     } else if (connected) {
-      badgeEl.textContent = "已登录 · 待建会话";
+      badgeEl.textContent = data.latest_session ? "已登录 · 可继续" : "已登录 · 待建会话";
       badgeEl.classList.add("is-connected");
     } else {
       badgeEl.textContent = "未登录";
@@ -894,6 +1041,8 @@ function paintSlotStatus(slot) {
   if (selected) {
     const stateLabel = blocked ? "状态待确认" : selected.awaiting_first_question ? "任务已创建，待首问" : "会话就绪";
     sessionLabel = `${platformSessionLabel(selected.ref)} · ${stateLabel}`;
+  } else if (connected && data.latest_session) {
+    sessionLabel = `可继续上次会话 ${platformSessionLabel(data.latest_session.ref)}`;
   }
   if (active) sessionLabel = "测试会话创建中或测评运行中";
   const current = connected
@@ -906,6 +1055,11 @@ function paintSlotStatus(slot) {
       : (enabled ? current : "真实接口 · 普通 HTTP");
   }
 
+  const resumeSession = slotEl(slot, "resumeSession");
+  if (resumeSession) {
+    resumeSession.hidden = !enabled || !currentBackend || !connected || Boolean(selected) || !data.latest_session;
+    resumeSession.disabled = busy || active;
+  }
   const newSession = slotEl(slot, "newSession");
   if (newSession) {
     newSession.hidden = !enabled || !connected;
@@ -955,19 +1109,13 @@ function paintPlatformStatus() {
   if (!platform) return;
   const grid = document.getElementById("platform-grid");
   const hasSecondary = Boolean(getSlotState("secondary", platform));
-  if (grid) grid.classList.toggle("single-slot", !hasSecondary);
+  if (grid) grid.classList.toggle("single-slot", !hasSecondary || currentRunMode !== "dual_agent");
 
   paintSlotStatus("primary");
   paintSlotStatus("secondary");
 
-  const currentBackend = platformStatusMatchesBackend(platform);
-  const anyBusy = platformBusy || slotUi.primary.busy || slotUi.secondary.busy;
-  const primaryReady = isSlotReady("primary", platform);
-  const dualReady = primaryReady && isSlotReady("secondary", platform);
-  const newRunBtn = document.getElementById("new-run");
-  if (newRunBtn) {
-    newRunBtn.disabled = !currentBackend || anyBusy || Boolean(platform.active) || (!primaryReady && !dualReady);
-  }
+  updateModeSwitchUi();
+  updateNewRunButton();
   if (document.getElementById("dialog")?.classList.contains("show")) {
     applyCreateRunUi();
   }
@@ -1008,6 +1156,7 @@ async function loadSecondaryTemplates(force = false) {
       const inputB = document.getElementById("agent-b-name");
       if (inputB) inputB.value = defaultAgentBName();
     }
+    syncSingleAgentNameInput();
   } catch (error) {
     if (errorBox) errorBox.textContent = `获取智能体列表失败：${error.message}`;
   } finally {
@@ -1034,13 +1183,16 @@ async function selectSecondaryTemplate() {
     });
     ui.selectedTemplateId = templateId;
     ui.selectedTemplateName = templateName;
-    if (getSlotState("secondary")?.selected_session) {
-      ui.templateChangedAfterSession = true;
-    }
+    const hadSession = Boolean(getSlotState("secondary")?.selected_session);
+    sessionStorage.removeItem(platformSlots.secondary.sessionKey);
+    ui.creationRequestId = null;
+    ui.templateChangedAfterSession = hadSession;
     if (!agentBNameDirty) {
       const inputB = document.getElementById("agent-b-name");
       if (inputB) inputB.value = defaultAgentBName();
     }
+    syncSingleAgentNameInput();
+    await refreshPlatformStatus();
   } catch (error) {
     if (errorBox) errorBox.textContent = error.message;
     select.value = ui.selectedTemplateId || "";
@@ -1083,6 +1235,7 @@ async function refreshPlatformStatus() {
   }
 
   paintPlatformStatus();
+  syncSingleAgentNameInput();
 
   if (secondary?.connected && secondary.supports_template_selection !== false) {
     loadSecondaryTemplates(false);
@@ -1282,8 +1435,9 @@ async function createSlotSession(slot) {
     ui.creationRequestId = null;
     if (slot === "secondary") ui.templateChangedAfterSession = false;
   } catch (error) {
-    // Reuse the ID if the local connection dropped before returning an outcome.
-    if (error.code && error.code !== "live_run_active") ui.creationRequestId = null;
+    // 远端可能已创建任务（uncertain/断连）时保留 request_id，避免重发造成重复任务。
+    const keepRequestId = !error.code || error.code === "live_run_active" || error.code === "platform_creation_uncertain";
+    if (!keepRequestId) ui.creationRequestId = null;
     throw error;
   }
 }
@@ -1308,26 +1462,32 @@ async function confirmSlotIdle(slot) {
 
 async function renderPlatformControls() {
   await refreshPlatformStatus();
-  const tasks = [];
-  for (const slot of ["primary", "secondary"]) {
-    const data = getSlotState(slot);
-    const ui = slotUi[slot];
-    if (platformState?.password_login_available && data && !data.connected && !ui.challengeId) {
-      tasks.push(showSlotCaptcha(slot));
-    }
-  }
-  if (tasks.length) await Promise.all(tasks);
+  await ensureVisibleCaptchas();
 }
 
 async function renderHealth() {
   const health = await api("/api/health");
-  document.getElementById("health").innerHTML = `
-    <div class="grid metrics">
-      <div><div class="label">黄金集</div><strong>${escapeHtml(health.golden)}</strong></div>
-      <div><div class="label">本地存储</div><strong>${escapeHtml(health.storage)}</strong></div>
-      <div><div class="label">数据库 / 智能体</div><strong>${escapeHtml(health.database)}</strong> / ${escapeHtml(health.agent)}</div>
-      <div><div class="label">评估 LLM</div><strong>${escapeHtml(health.evaluator_llm || "—")}</strong></div>
-    </div>`;
+  const database = health.database || "";
+  const databaseLabel = database === "ok" ? "已连接"
+    : (database === "skipped" || !database) ? "未配置"
+      : database.startsWith("error") ? "连接异常" : database;
+  const agent = health.agent || "";
+  const agentLabel = agent === "stream_configured" ? "流式已配置"
+    : agent === "configured" ? "已配置"
+      : agent === "not_configured" ? "未配置" : agent || "未记录";
+  const llm = health.evaluator_llm || "";
+  const llmLabel = llm === "configured" ? "已配置"
+    : llm === "disabled" ? "已停用"
+      : llm === "not_configured" ? "未配置" : llm || "未记录";
+  const items = [
+    ["黄金集", health.golden === "ok" ? "已就绪" : "缺失", health.golden !== "ok"],
+    ["本地存储", health.storage === "ok" ? "正常" : "异常", health.storage !== "ok"],
+    ["数据库 / 智能体", `${databaseLabel} · ${agentLabel}`, database.startsWith("error")],
+    ["评估模型", llmLabel, llm === "not_configured"],
+  ];
+  document.getElementById("health").innerHTML = items.map(([label, value, bad]) =>
+    `<span class="health-item${bad ? " is-bad" : ""}"><span class="health-label">${escapeHtml(label)}</span><strong>${escapeHtml(value)}</strong></span>`
+  ).join("");
 }
 
 function runModeBadge(mode) {
@@ -1374,7 +1534,7 @@ async function renderRunList() {
       const isDual = mode === "dual_agent";
       const runSub = isDual && r.secondary_agent_name
         ? `<span class="run-agents-sub">${escapeHtml(r.agent_name || "A")} vs ${escapeHtml(r.secondary_agent_name)}</span>`
-        : "";
+        : (!isDual && r.agent_name ? `<span class="run-agents-sub">${escapeHtml(r.agent_name)}</span>` : "");
       const col1 = isDual ? pct(h.both_completed_rate ?? h.pass_rate ?? s.case_pass_rate) : pct(h.pass_rate ?? s.case_pass_rate);
       const col2 = isDual ? pct(h.consistency_rate ?? h.accuracy ?? s.numeric_accuracy) : pct(h.accuracy ?? s.numeric_accuracy);
       const col3 = isDual ? dualRunWinnerBrief(h, s) : pct(h.assessability ?? s.assessability_rate);
@@ -1409,18 +1569,39 @@ function renderIndex() {
 }
 
 function setRunMode(mode) {
+  if (!["sql_benchmark", "dual_agent", "report"].includes(mode)) return;
   currentRunMode = mode;
-  document.querySelectorAll("#run-mode-switch [data-run-mode]").forEach(btn => {
-    const active = btn.dataset.runMode === mode;
-    btn.classList.toggle("is-active", active);
-    btn.setAttribute("aria-checked", String(active));
-  });
+  if (mode === "report") currentSingleSlot = "primary";
+  persistRunMode(mode);
   const scope = document.getElementById("scope");
-  if (mode === "report") {
-    scope.value = "report";
-  } else if (scope.value === "report") {
-    scope.value = "sequential10";
+  if (scope) {
+    if (mode === "report") {
+      scope.value = "report";
+    } else if (scope.value === "report") {
+      scope.value = "sequential10";
+    }
   }
+  updateModeSwitchUi();
+  paintPlatformStatus();
+  syncSingleAgentNameInput();
+  ensureVisibleCaptchas().catch(error => {
+    const box = slotEl(activeEvaluationSlot(), "error");
+    if (box) box.textContent = error.message;
+  });
+  applyCreateRunUi();
+}
+
+function setSingleSlot(slot) {
+  if (currentRunMode === "report") return;
+  if (!platformState?.enabled || !platformState?.slots?.secondary) return;
+  currentSingleSlot = slot === "secondary" ? "secondary" : "primary";
+  updateModeSwitchUi();
+  paintPlatformStatus();
+  syncSingleAgentNameInput();
+  ensureVisibleCaptchas().catch(error => {
+    const box = slotEl(currentSingleSlot, "error");
+    if (box) box.textContent = error.message;
+  });
   applyCreateRunUi();
 }
 
@@ -1524,13 +1705,13 @@ function paintDualReadiness() {
     ? "本地普通 HTTP 接口"
     : readyA
       ? `${platformSessionLabel(primary.selected_session.ref)} · 已就绪`
-      : (!primary?.connected ? "未登录，请在首页左侧卡片登录平台 A" : primary.blocked ? "会话待确认，请先解除暂停" : "未建测试会话，请先点击左侧「新建测试会话」");
+      : (!primary?.connected ? "未登录，请在首页左侧卡片登录平台 A" : primary.blocked ? "会话待确认，请先解除暂停" : "已登录，点击开始后将自动准备测试会话");
   const tmplLabel = slotUi.secondary.selectedTemplateName || secondary?.saved_account?.selected_template_name || "";
   const textB = !secondary
     ? "当前后端未启用双平台对比槽位"
     : readyB
       ? `${platformSessionLabel(secondary.selected_session.ref)}${tmplLabel ? ` · 目标智能体：${tmplLabel}` : ""} · 已就绪`
-      : (!secondary.connected ? "未登录，请在首页右侧卡片登录平台 B" : secondary.blocked ? "会话待确认，请先解除暂停" : "未建测试会话，请先点击右侧「新建测试会话」");
+      : (!secondary.connected ? "未登录，请在首页右侧卡片登录平台 B" : secondary.blocked ? "会话待确认，请先解除暂停" : "已登录，点击开始后将自动准备测试会话");
 
   box.hidden = false;
   box.className = "dual-readiness" + (bothReady ? "" : " is-blocked");
@@ -1565,16 +1746,23 @@ function applyCreateRunUi() {
   document.getElementById("report-questions").hidden = !isReport;
 
   const sessionContext = document.getElementById("run-session-context");
-  const primaryRef = getSlotState("primary")?.selected_session?.ref;
   if (sessionContext) {
-    sessionContext.textContent = !isDual && primaryRef ? `测试会话 ${platformSessionLabel(primaryRef)}` : "";
-    sessionContext.hidden = isDual || !primaryRef;
+    if (isDual) {
+      sessionContext.textContent = "";
+      sessionContext.hidden = true;
+    } else {
+      const slot = activeEvaluationSlot();
+      const slotLabel = getSlotState(slot)?.label || (slot === "secondary" ? "智能体 B" : "智能体 A");
+      const activeRef = getSlotState(slot)?.selected_session?.ref;
+      sessionContext.textContent = `被测平台：${slotLabel}${activeRef ? ` · 测试会话 ${platformSessionLabel(activeRef)}` : " · 点击开始后自动准备测试会话"}`;
+      sessionContext.hidden = false;
+    }
   }
 
-  const dualReady = paintDualReadiness();
+  paintDualReadiness();
   const confirmBtn = document.getElementById("confirm");
   if (confirmBtn) {
-    confirmBtn.disabled = isDual ? !dualReady : (Boolean(platformState?.enabled) && !isSlotReady("primary"));
+    confirmBtn.disabled = runSubmitting || !canSubmitRun();
   }
 
   if (isReport) {
@@ -1632,17 +1820,25 @@ const waterLossQuestions = [
 ];
 
 async function startRun() {
+  if (runSubmitting) return;
   const button = document.getElementById("confirm");
-  button.disabled = true;
+  runSubmitting = true;
+  if (button) {
+    button.disabled = true;
+    button.textContent = "正在准备…";
+  }
   document.getElementById("start-error").textContent = "";
-  const primarySessionRef = getSlotState("primary")?.selected_session?.ref;
-  const secondarySessionRef = getSlotState("secondary")?.selected_session?.ref;
+  // 冻结本次提交的模式、槽位与范围，避免异步准备期间被界面切换影响。
+  const mode = currentRunMode;
+  const activeSlot = mode === "report" ? "primary" : currentSingleSlot;
+  const scopeValue = document.getElementById("scope").value;
+  const agentNameInput = document.getElementById("agent-name");
+  const agentName = agentANameDirty ? (agentNameInput?.value || "").trim() : "";
   try {
-    const scope = document.getElementById("scope").value;
     let body;
-    if (currentRunMode === "dual_agent") {
-      if (platformState?.enabled && (!isSlotReady("primary") || !isSlotReady("secondary"))) {
-        throw new Error("请先在首页完成平台 A 与平台 B 的登录并各自新建测试会话");
+    if (mode === "dual_agent") {
+      if (platformState?.enabled && (!slotConnected("primary") || !slotConnected("secondary"))) {
+        throw new Error("请先在首页完成平台 A 与平台 B 的登录");
       }
       const agentAName = (document.getElementById("agent-a-name").value || "").trim() || "漏损智能体（A）";
       const agentBName = (document.getElementById("agent-b-name").value || "").trim() || defaultAgentBName();
@@ -1651,49 +1847,84 @@ async function startRun() {
         agent_name: agentAName,
         secondary_agent_name: agentBName,
       };
-      if (primarySessionRef) body.session_ref = primarySessionRef;
-      if (secondarySessionRef) body.secondary_session_ref = secondarySessionRef;
-      const tmplId = slotUi.secondary.selectedTemplateId || getSlotState("secondary")?.saved_account?.selected_template_id || "";
-      if (tmplId) body.secondary_template_id = tmplId;
-      if (scope === "adhoc") {
+      if (scopeValue === "adhoc") {
         const questions = adhocQuestionList();
         if (!questions.length) throw new Error("请至少输入一道题");
         body.adhoc_questions = questions;
       } else {
-        body.case_ids = await resolveScope(scope);
-        body.numeric_only = scope !== "all";
+        body.case_ids = await resolveScope(scopeValue);
+        body.numeric_only = scopeValue !== "all";
       }
-    } else if (currentRunMode === "report" || scope === "report") {
-      const agentName = document.getElementById("agent-name").value || "water-loss-agent";
+    } else if (mode === "report" || scopeValue === "report") {
       await loadReportOptions();
       const reportCaseIds = [...document.querySelectorAll("#report-case-options input:checked")].map(input => input.value);
       if (!reportCaseIds.length) throw new Error("请至少选择一道报告评测题");
-      body = {report_case_ids: reportCaseIds, agent_name: agentName};
-      if (primarySessionRef) body.session_ref = primarySessionRef;
-    } else if (scope === "adhoc") {
-      const agentName = document.getElementById("agent-name").value || "water-loss-agent";
+      body = {run_mode: "report", report_case_ids: reportCaseIds, platform_slot: activeSlot};
+      if (agentName) body.agent_name = agentName;
+    } else if (scopeValue === "adhoc") {
       const questions = adhocQuestionList();
       if (!questions.length) throw new Error("请至少输入一道题");
-      body = { numeric_only: true, adhoc_questions: questions, anchor_time: null, agent_name: agentName };
-      if (primarySessionRef) body.session_ref = primarySessionRef;
+      body = {numeric_only: true, adhoc_questions: questions, anchor_time: null};
+      if (platformState?.enabled) body.platform_slot = activeSlot;
+      if (agentName) body.agent_name = agentName;
     } else {
-      const agentName = document.getElementById("agent-name").value || "water-loss-agent";
-      const case_ids = await resolveScope(scope);
-      body = {
-        numeric_only: scope !== "all",
-        case_ids,
-        anchor_time: document.getElementById("anchor").value || null,
-        agent_name: agentName,
-      };
-      if (primarySessionRef) body.session_ref = primarySessionRef;
+      const case_ids = await resolveScope(scopeValue);
+      body = {numeric_only: scopeValue !== "all", case_ids, anchor_time: null};
+      if (platformState?.enabled) body.platform_slot = activeSlot;
+      if (agentName) body.agent_name = agentName;
     }
-    const created = await api("/api/runs", { method: "POST", body: JSON.stringify(body) });
+    if (mode !== "dual_agent" && activeSlot === "secondary") {
+      const tmplId = slotUi.secondary.selectedTemplateId || getSlotState("secondary")?.saved_account?.selected_template_id || "";
+      if (tmplId) body.template_id = tmplId;
+    }
+
+    // 先校验范围，再按 A→B 串行补缺会话，复查后仅提交一次。
+    if (platformState?.enabled) {
+      const slots = mode === "dual_agent" ? ["primary", "secondary"] : [activeSlot];
+      for (const slot of slots) {
+        if (!slotConnected(slot)) {
+          throw new Error(slot === "secondary" ? "请先在首页登录平台 B" : "请先在首页登录平台 A");
+        }
+        if (getSlotState(slot)?.selected_session) continue;
+        if (button) button.textContent = "正在准备测试会话…";
+        await createSlotSession(slot);
+        await refreshPlatformStatus();
+        if (!getSlotState(slot)?.selected_session) {
+          throw new Error("测试会话未就绪，请稍后重试");
+        }
+      }
+    }
+
+    if (mode === "dual_agent") {
+      const primaryRef = getSlotState("primary")?.selected_session?.ref;
+      const secondaryRef = getSlotState("secondary")?.selected_session?.ref;
+      if (platformState?.enabled && (!primaryRef || !secondaryRef)) {
+        throw new Error("测试会话未就绪，请稍后重试");
+      }
+      if (primaryRef) body.session_ref = primaryRef;
+      if (secondaryRef) body.secondary_session_ref = secondaryRef;
+      const tmplId = slotUi.secondary.selectedTemplateId || getSlotState("secondary")?.saved_account?.selected_template_id || "";
+      if (tmplId) body.secondary_template_id = tmplId;
+    } else {
+      const activeRef = getSlotState(activeSlot)?.selected_session?.ref;
+      if (platformState?.enabled && !activeRef) {
+        throw new Error("测试会话未就绪，请稍后重试");
+      }
+      if (activeRef) body.session_ref = activeRef;
+    }
+
+    if (button) button.textContent = "正在启动测评…";
+    const created = await api("/api/runs", {method: "POST", body: JSON.stringify(body)});
     location.href = "/runs/" + encodeURIComponent(created.run_id);
   } catch (err) {
     document.getElementById("start-error").textContent = err.message;
     if (err.code?.startsWith("platform_auth_")) await refreshPlatformStatus().catch(() => {});
   } finally {
-    button.disabled = false;
+    runSubmitting = false;
+    if (button) {
+      button.textContent = "开始";
+      button.disabled = false;
+    }
     applyCreateRunUi();
   }
 }
@@ -1729,6 +1960,7 @@ function renderRunProgress(progress, status) {
   box.hidden = false;
   box.innerHTML = `<div class="progress-head"><strong>执行进度 ${done} / ${total}</strong><span>${ratio}%</span></div>
     <div class="progress-bar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${ratio}"><i style="width:${ratio}%"></i></div>
+    ${progress.current_question ? `<p class="progress-question">当前题目：${escapeHtml(String(progress.current_question))}</p>` : ""}
     ${active.length ? `<ul class="progress-cases">${active.join("")}</ul>` : `<p class="progress-cases">${pending}</p>`}`;
 }
 
@@ -1812,6 +2044,7 @@ async function renderRun() {
     const e = run.evaluation_metrics || {};
     const isDual = e.run_mode === "dual_agent" || run.run_mode === "dual_agent" || Boolean(e.dual);
     runIsDual = isDual;
+    currentRunStatus = run.status;
     const final = e.final || {};
     const quality = e.report || e.numeric || {};
     const assessability = e.assessability || {};
@@ -1820,7 +2053,9 @@ async function renderRun() {
     const sessionName = run.platform_session?.name;
     const secondarySessionName = run.secondary_platform_session?.name
       || (run.platform_session?.secondary_ref ? platformSessionLabel(run.platform_session.secondary_ref) : "");
-    const sessionMeta = [sessionName, secondarySessionName].filter(Boolean).join(" / ");
+    const boundSlot = run.platform_session?.slot;
+    const slotLabel = boundSlot === "secondary" ? "平台 B" : boundSlot === "primary" ? "平台 A" : "";
+    const sessionMeta = [slotLabel, sessionName, secondarySessionName].filter(Boolean).join(" / ");
     document.getElementById("run-title").textContent = isDual
       ? "双智能体对比评测"
       : (e.report ? "智能体输出报告评测" : "评估指标");
@@ -1894,15 +2129,15 @@ async function renderRun() {
 
     syncRunStatusFilterOptions(isDual);
     renderDiagnostics(e, isDual);
-    await renderCaseTable(runId, isDual);
+    await renderCaseTable(runId, isDual, run.status);
     if (run.status === "RUNNING" || run.status === "PENDING") setTimeout(poll, 1200);
   };
   document.getElementById("export-json").onclick = () => location.href = `/api/runs/${encodeURIComponent(runId)}/export?format=json`;
   document.getElementById("export-xlsx").onclick = () => location.href = `/api/runs/${encodeURIComponent(runId)}/export?format=xlsx`;
   document.getElementById("export-html").onclick = () => location.href = `/api/runs/${encodeURIComponent(runId)}/export?format=html`;
   ["q", "status", "result-type"].forEach(id => {
-    document.getElementById(id).addEventListener("input", () => renderCaseTable(runId, runIsDual));
-    document.getElementById(id).addEventListener("change", () => renderCaseTable(runId, runIsDual));
+    document.getElementById(id).addEventListener("input", () => renderCaseTable(runId, runIsDual, currentRunStatus));
+    document.getElementById(id).addEventListener("change", () => renderCaseTable(runId, runIsDual, currentRunStatus));
   });
   await poll();
 }
@@ -2071,7 +2306,8 @@ function performanceTrace(performance) {
     ${events.length > 120 ? '<p class="note">展示前 120 条，完整采集结果见 trace.jsonl。</p>' : ""}</details>`;
 }
 
-async function renderCaseTable(runId, isDual = false) {
+async function renderCaseTable(runId, isDual = false, runStatus = currentRunStatus) {
+  const requestSeq = ++caseTableRequestSeq;
   const params = new URLSearchParams();
   const q = document.getElementById("q").value;
   const status = document.getElementById("status").value;
@@ -2080,10 +2316,22 @@ async function renderCaseTable(runId, isDual = false) {
   if (status) params.set("status", status);
   if (resultType) params.set("result_type", resultType);
   const data = await api(`/api/runs/${encodeURIComponent(runId)}/cases?` + params.toString());
+  if (requestSeq !== caseTableRequestSeq) return false; // 丢弃过时响应
   const box = document.getElementById("case-table");
   if (!data.cases.length) {
-    box.innerHTML = `<div class="empty">${status === "RUNNING" ? "正在执行…" : "没有符合筛选的题目。"}</div>`;
-    return;
+    const filtered = Boolean(q || status || resultType);
+    let message;
+    if (filtered) {
+      message = "没有符合筛选的题目。";
+    } else if (runStatus === "RUNNING") {
+      message = "正在执行首道题目，完成后将实时展示…";
+    } else if (runStatus === "PENDING") {
+      message = "批次已开始，正在准备题目…";
+    } else {
+      message = "本批次没有题目结果。";
+    }
+    box.innerHTML = `<div class="empty">${escapeHtml(message)}</div>`;
+    return true;
   }
   const ranked = data.cases;
   if (isDual) {
@@ -2560,6 +2808,8 @@ function bindPlatformSlotEvents(slot) {
   if (logoutBtn) logoutBtn.onclick = () => platformSlotAction(slot, () => logoutSlotAccount(slot));
   const newSessionBtn = slotEl(slot, "newSession");
   if (newSessionBtn) newSessionBtn.onclick = () => platformSlotAction(slot, () => createSlotSession(slot));
+  const resumeSessionBtn = slotEl(slot, "resumeSession");
+  if (resumeSessionBtn) resumeSessionBtn.onclick = () => resumeLatestSession(slot);
   const confirmIdleBtn = slotEl(slot, "confirmIdle");
   if (confirmIdleBtn) confirmIdleBtn.onclick = () => confirmSlotIdle(slot);
 }
@@ -2567,8 +2817,9 @@ function bindPlatformSlotEvents(slot) {
 document.addEventListener("DOMContentLoaded", () => {
   const page = document.querySelector("main")?.dataset.page;
   if (page === "index") {
+    currentRunMode = restoreRunMode();
     const scopeSelect = document.getElementById("scope");
-    scopeSelect.value = "sequential10";
+    scopeSelect.value = currentRunMode === "report" ? "report" : "sequential10";
     scopeSelect.onchange = () => {
       if (currentRunMode === "sql_benchmark" && scopeSelect.value === "report") {
         setRunMode("report");
@@ -2579,12 +2830,26 @@ document.addEventListener("DOMContentLoaded", () => {
     document.querySelectorAll("#run-mode-switch [data-run-mode]").forEach(btn => {
       btn.onclick = () => setRunMode(btn.dataset.runMode);
     });
+    document.querySelectorAll("#home-mode-switch [data-home-mode]").forEach(btn => {
+      btn.onclick = () => setRunMode(btn.dataset.homeMode);
+    });
+    document.querySelectorAll("#single-slot-switch [data-single-slot]").forEach(btn => {
+      btn.onclick = () => setSingleSlot(btn.dataset.singleSlot);
+    });
     const agentBInput = document.getElementById("agent-b-name");
     if (agentBInput) {
       agentBInput.addEventListener("input", () => {
         agentBNameDirty = Boolean(agentBInput.value.trim());
       });
     }
+    const agentAInput = document.getElementById("agent-name");
+    if (agentAInput) {
+      agentAInput.addEventListener("input", () => {
+        agentANameDirty = true;
+      });
+    }
+    updateModeSwitchUi();
+    syncSingleAgentNameInput();
     applyCreateRunUi();
     document.getElementById("load-water-loss-questions").onclick = () => {
       const input = document.getElementById("adhoc-text");

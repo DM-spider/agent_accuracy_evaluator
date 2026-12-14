@@ -71,6 +71,10 @@ class CreateRunBody(BaseModel):
     # 临时题：在弹窗里直接粘贴的题目；命不中黄金题时套用 TMP-000 的 SQL 基准。
     adhoc_questions: Optional[List[str]] = None
     run_mode: str = "sql_benchmark"
+    # 单智能体模式的被测平台槽位；缺省仍为平台 A，保持旧请求兼容。
+    platform_slot: Optional[str] = None
+    # 单智能体使用平台 B 时可指定目标智能体模板；缺省读取已保存模板偏好。
+    template_id: Optional[str] = None
     secondary_session_ref: Optional[UUID] = None
     secondary_agent_name: Optional[str] = None
     secondary_template_id: Optional[str] = None
@@ -528,14 +532,24 @@ def create_run(body: CreateRunBody, request: Request = None) -> Dict[str, Any]:
     if raw_mode not in {"sql_benchmark", "report", "dual_agent"}:
         _error("invalid_run_mode", f"不支持的评测模式：{body.run_mode}")
     dual_run = raw_mode == "dual_agent"
+    single_slot_given = body.platform_slot is not None and str(body.platform_slot).strip() != ""
+    template_given = body.template_id is not None and str(body.template_id).strip() != ""
+    active_slot = _resolve_slot(body.platform_slot)
+    platform_enabled = bool((settings.get("platform") or {}).get("enabled"))
+    if dual_run and (single_slot_given or template_given):
+        _error("dual_slot_conflict", "双智能体对比模式不支持单独指定平台槽位或模板")
     report_run = body.report_case_ids is not None or raw_mode == "report"
+    if report_run and active_slot == "secondary":
+        _error("report_requires_primary", "报告评测仅支持使用智能体 A（漏损工作台）")
+    if not platform_enabled and (active_slot == "secondary" or template_given):
+        _error("platform_disabled", "当前未启用业务平台流式接口")
     if dual_run and body.report_case_ids is not None:
         _error("mixed_dual_report_run", "双智能体对比模式不支持与报告评测题混用")
     report_contracts = []
     if report_run:
         if body.case_ids is not None or body.adhoc_questions is not None:
             _error("mixed_report_run", "请单独选择报告评测题")
-        if not (settings.get("platform") or {}).get("enabled"):
+        if not platform_enabled:
             _error("report_platform_required", "报告评测需要支持多轮对话的业务工作台连接")
         catalog = report_catalog()
         chosen = set(body.report_case_ids or [])
@@ -553,7 +567,11 @@ def create_run(body: CreateRunBody, request: Request = None) -> Dict[str, Any]:
         secondary_agent_name = (body.secondary_agent_name or "").strip() or saved_b_name or "对比智能体（B）"
         effective_mode = "dual_agent"
     else:
-        agent_name = body.agent_name or "water-loss-agent"
+        if active_slot == "secondary":
+            saved_b_name = str(_slot_auth(st, "secondary").saved_account_info().get("selected_template_name") or "").strip()
+            agent_name = (body.agent_name or "").strip() or saved_b_name or "通用工作空间（B）"
+        else:
+            agent_name = body.agent_name or "water-loss-agent"
         secondary_agent_name = ""
         effective_mode = "report" if report_run else "sql_benchmark"
 
@@ -598,21 +616,28 @@ def create_run(body: CreateRunBody, request: Request = None) -> Dict[str, Any]:
     session_b = None
     model_code_b = ""
     browser_key_b = None
-    platform_enabled = bool((settings.get("platform") or {}).get("enabled"))
     if platform_enabled:
         if request:
             _require_json(request)
-        browser_key = _browser_key(request, "primary")
-        connection = _platform_connection(st, request, slot="primary")
+        browser_key = _browser_key(request, active_slot)
+        connection = _platform_connection(
+            st,
+            request,
+            slot=active_slot,
+            template_id=body.template_id if active_slot == "secondary" else None,
+        )
         if not body.session_ref:
-            msg = "请先新建智能体 A 测试会话" if dual_run else "请先新建测试会话"
+            if active_slot == "secondary":
+                msg = "请先新建智能体 B 测试会话"
+            else:
+                msg = "请先新建智能体 A 测试会话" if dual_run else "请先新建测试会话"
             _error("platform_session_required", msg)
         session = _test_session(st, connection, body.session_ref)
         try:
             model_code = connection.fetch_model_code()
         except PlatformSessionError as exc:
             if exc.code == "platform_auth_expired":
-                _slot_auth(st, "primary").discard(browser_key)
+                _slot_auth(st, active_slot).discard(browser_key)
             _platform_error(exc)
         if dual_run:
             browser_key_b = _browser_key(request, "secondary")
@@ -733,8 +758,13 @@ def create_run(body: CreateRunBody, request: Request = None) -> Dict[str, Any]:
                 )
                 _error("session_unconfirmed", msg, 409)
             guard = lease
-            if _slot_auth(st, "primary").identity(browser_key) != connection.identity:
-                _error("platform_auth_required", "智能体账号已变更，请在首页重新连接后发问", 401)
+            if _slot_auth(st, active_slot).identity(browser_key) != connection.identity:
+                msg = (
+                    "智能体 B 账号已变更，请在首页重新连接后发问"
+                    if active_slot == "secondary"
+                    else "智能体账号已变更，请在首页重新连接后发问"
+                )
+                _error("platform_auth_required", msg, 401)
             current_session = _test_session(st, connection, body.session_ref)
             if current_session["retired"]:
                 _error("platform_session_retired", "原会话的首次发问未取得会话 ID，请新建测试会话", 409)
@@ -773,7 +803,8 @@ def create_run(body: CreateRunBody, request: Request = None) -> Dict[str, Any]:
             if session:
                 binding_payload["ref"] = session["ref"]
                 binding_payload["task_id"] = client.task_id
-                if dual_run:
+                binding_payload["slot"] = active_slot
+                if dual_run or active_slot == "secondary":
                     binding_payload["template_id"] = getattr(client, "template_id", "")
             if dual_run and session_b:
                 binding_payload["secondary_ref"] = session_b["ref"]
@@ -808,7 +839,7 @@ def create_run(body: CreateRunBody, request: Request = None) -> Dict[str, Any]:
                 try:
                     if guard:
                         if getattr(client, "authorization_expired", False):
-                            _slot_auth(st, "primary").discard(browser_key)
+                            _slot_auth(st, active_slot).discard(browser_key)
                         if completed_a:
                             guard.release()
                     if guard_b:
@@ -877,6 +908,7 @@ def _slot_status(
     saved_account = auth.saved_account_info()
     effective_template = _effective_template_id(auth, slot)
     selected = None
+    latest = None
     pending = []
     if identity:
         connection = PlatformConnection(
@@ -909,6 +941,25 @@ def _slot_status(
                     "blocked": blocked,
                     "awaiting_first_question": not session["session_id"],
                 }
+            if (
+                latest is None
+                and session["profile_id"] == connection.profile_id
+                and not session.get("retired")
+                and not blocked
+            ):
+                # 仅作为「继续上次会话」候选，前端不得自动替换显式选择。
+                latest = {
+                    "ref": session["ref"],
+                    "task_id": session["task_id"],
+                    "workbench_url": workbench_task_url(
+                        session["task_id"],
+                        session["session_id"],
+                        referer=s_cfg.referer,
+                        template_id=effective_template,
+                    ),
+                    "blocked": False,
+                    "awaiting_first_question": not session["session_id"],
+                }
             if blocked:
                 pending.append(
                     {
@@ -927,6 +978,7 @@ def _slot_status(
         "account_name": (identity.account_name or identity.user_id) if identity else None,
         "saved_account": saved_account,
         "selected_session": selected,
+        "latest_session": latest,
         "pending_sessions": pending,
         "blocked": bool(selected and selected["blocked"]),
     }

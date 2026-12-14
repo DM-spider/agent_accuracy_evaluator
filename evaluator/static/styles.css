@@ -46,6 +46,52 @@ button { cursor: pointer; }
 .platform-controls select { max-width: 100%; }
 .platform-controls p { color: var(--stamp-fail); margin: 0; }
 .platform-controls p.platform-note { color: var(--muted); font-size: 13px; line-height: 1.6; }
+
+/* ===== 首页模式前置、单卡聚焦与紧凑健康条 ===== */
+.home-mode-switch { margin: 12px 0 4px; }
+.single-slot-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  padding: 4px;
+  background: var(--paper-deep);
+  border: 1px solid var(--line);
+}
+.single-slot-bar[hidden] { display: none; }
+.single-slot-label {
+  padding: 0 8px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--muted);
+}
+.single-slot-bar .mode-seg { padding: 6px 12px; }
+.new-run-hint {
+  max-width: 190px;
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--muted);
+}
+.new-run-hint[hidden] { display: none; }
+.health-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 22px;
+  padding: 10px 14px;
+  background: #fff;
+  border: 1px solid var(--line);
+  font-size: 13px;
+}
+.health-item { display: inline-flex; align-items: baseline; gap: 6px; }
+.health-item .health-label { color: var(--muted); font-size: 12px; }
+.health-item strong { font-weight: 600; color: var(--ink); }
+.health-item.is-bad strong { color: var(--stamp-fail); }
+.progress-question {
+  margin: 8px 0 0;
+  font-size: 13px;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
 .platform-controls button:disabled, #new-run:disabled { opacity: 0.55; cursor: default; }
 .platform-login {
   display: grid;
