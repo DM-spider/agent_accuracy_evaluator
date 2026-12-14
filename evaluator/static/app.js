@@ -53,6 +53,38 @@ const dimensionLabels = {
   period: "期间", scope: "范围", grain: "粒度", field_coverage: "字段",
   row_coverage: "行覆盖", numeric_accuracy: "数值", unit_caliber: "单位口径"
 };
+const dualDimensionOrder = [
+  "period", "scope", "caliber_unit", "numeric_consistency", "completeness", "clarity_actionability"
+];
+const dualDimensionLabels = {
+  period: "期间对齐",
+  scope: "对象范围",
+  caliber_unit: "口径与单位",
+  numeric_consistency: "数值一致性",
+  completeness: "回答完整性",
+  clarity_actionability: "表达清晰度"
+};
+const consistencyLabels = {
+  CONSISTENT: "一致",
+  PARTIAL: "部分一致",
+  DIVERGENT: "分歧",
+  UNEVALUABLE: "无法评估"
+};
+const dualIssueTypeLabels = {
+  PERIOD_MISMATCH: "期间差异",
+  SCOPE_MISMATCH: "范围差异",
+  CALIBER_MISMATCH: "口径差异",
+  UNIT_MISMATCH: "单位差异",
+  NUMERIC_MISMATCH: "数值差异",
+  NUMERIC_DIFF: "数值差异",
+  VALUE_DIFF: "数值差异",
+  COMPLETENESS_DIFF: "完整性差异",
+  MISSING_INFO: "信息缺失",
+  CLARITY_DIFF: "表达清晰度差异",
+  CONCLUSION_DIFF: "结论分歧",
+  METHOD_DIFF: "分析方法差异",
+  OTHER: "其他差异"
+};
 const dimensionStatusLabels = {MATCH: "一致", PARTIAL: "部分", MISMATCH: "不一致", UNKNOWN: "未知", NA: "不适用"};
 const issueTypeLabels = {
   PERIOD_MISMATCH: "期间不一致", SCOPE_MISMATCH: "范围不一致", GRAIN_MISMATCH: "粒度不一致",
@@ -69,11 +101,24 @@ function stamp(status) {
     RUNNING: "运行中", PENDING: "等待中", COMPLETED: "已完成",
     FAILED: "运行失败", INTERRUPTED: "已中断"
   };
-  return `<span class="stamp ${status || ""}">${labels[status] || status || "—"}</span>`;
+  return `<span class="stamp ${escapeHtml(status || "")}">${escapeHtml(labels[status] || status || "—")}</span>`;
 }
 
 function verdictLabel(status) {
-  return {QUALIFIED: "合格", PARTIAL: "部分作答", UNQUALIFIED: "不合格", UNEVALUABLE: "无法评估"}[status] || status || "无法评估";
+  return {
+    QUALIFIED: "合格",
+    PARTIAL: "部分作答",
+    UNQUALIFIED: "不合格",
+    UNEVALUABLE: "无法评估",
+    A_WIN: "智能体 A 胜",
+    B_WIN: "智能体 B 胜",
+    TIE_CONSISTENT: "一致平局",
+    BOTH_POOR: "双差"
+  }[status] || status || "无法评估";
+}
+
+function consistencyLabel(status) {
+  return consistencyLabels[status] || status || "—";
 }
 
 function verdictNote(c) {
@@ -84,11 +129,21 @@ function verdictNote(c) {
   return "与 SQL 不一致";
 }
 
+function dualVerdictNote(c) {
+  if (c.summary) return c.summary;
+  const verdict = c.final_verdict || c.auto_verdict;
+  if (verdict === "A_WIN") return "智能体 A 综合表现更优";
+  if (verdict === "B_WIN") return "智能体 B 综合表现更优";
+  if (verdict === "TIE_CONSISTENT") return "双边回答结论一致";
+  if (verdict === "BOTH_POOR") return "双边回答均存在明显不足";
+  return "无法自动评估";
+}
+
 function resultCell(c) {
   const verdict = c.final_verdict || "UNEVALUABLE";
   const overridden = Boolean(c.manual_verdict) && c.manual_verdict !== c.auto_verdict;
   const mark = overridden ? '<span class="verdict-stamp" aria-label="已平反">平反</span>' : "";
-  return `<span class="result-cell">${mark}<span class="result-tag ${verdict}">${verdictLabel(verdict)}</span></span>`;
+  return `<span class="result-cell">${mark}<span class="result-tag ${escapeHtml(verdict)}">${escapeHtml(verdictLabel(verdict))}</span></span>`;
 }
 
 function runIdFromPath() {
@@ -342,218 +397,935 @@ function bindLlmDiff(panel) {
   });
 }
 
-const platformSessionKey = "evaluator.platformSession";
+function dualDimAdvantage(dim) {
+  const raw = String(dim?.winner || dim?.better || dim?.advantage || dim?.preferred || "").trim().toUpperCase();
+  if (raw === "A" || raw === "A_WIN" || raw === "AGENT_A") return {code: "A", text: "A 占优"};
+  if (raw === "B" || raw === "B_WIN" || raw === "AGENT_B") return {code: "B", text: "B 占优"};
+  if (raw === "TIE" || raw === "EQUAL" || raw === "BOTH" || raw === "NONE" || raw === "DRAW") return {code: "TIE", text: "持平"};
+  return {code: "", text: ""};
+}
+
+function dualDifferenceDimension(item) {
+  if (item?.dimension && dualDimensionLabels[item.dimension]) return item.dimension;
+  const type = String(item?.type || item?.category || "").toUpperCase();
+  return {
+    PERIOD_MISMATCH: "period",
+    SCOPE_MISMATCH: "scope",
+    CALIBER_MISMATCH: "caliber_unit",
+    UNIT_MISMATCH: "caliber_unit",
+    NUMERIC_MISMATCH: "numeric_consistency",
+    NUMERIC_DIFF: "numeric_consistency",
+    VALUE_DIFF: "numeric_consistency",
+    WRONG_VALUE: "numeric_consistency",
+    COMPLETENESS_DIFF: "completeness",
+    MISSING_INFO: "completeness",
+    MISSING_FIELD: "completeness",
+    MISSING_ROW: "completeness",
+    CLARITY_DIFF: "clarity_actionability",
+  }[type] || "other";
+}
+
+function dualSeverityInfo(severity) {
+  const raw = String(severity || "").toUpperCase();
+  if (raw === "HIGH" || raw === "ERROR" || raw === "CRITICAL") return {cls: "error", label: "高"};
+  if (raw === "MEDIUM" || raw === "WARNING" || raw === "WARN") return {cls: "warning", label: "中"};
+  if (raw === "LOW" || raw === "INFO") return {cls: "info", label: "低"};
+  return {cls: "warning", label: raw || "—"};
+}
+
+function renderDualDiff(dualEvaluation, judgment, agentAName, agentBName) {
+  const artifact = dualEvaluation || {};
+  const data = artifact.evaluation || null;
+  const judge = judgment || {};
+  if (!data) {
+    const note = judge.summary ? `<p>${escapeHtml(judge.summary)}</p>` : "<p>双智能体对比评估完成后，将显示胜负结论、一致性判定、六维对比和差异明细。</p>";
+    return `<div class="llm-empty"><strong>尚无双智能体对比结果</strong>${note}</div>`;
+  }
+  const verdict = judge.final_verdict || data.winner || "UNEVALUABLE";
+  const consistency = judge.consistency || data.consistency || "UNEVALUABLE";
+  const overridden = Boolean(judge.manual_verdict) && judge.manual_verdict !== judge.auto_verdict;
+  const confidence = data.confidence;
+  const dimensions = data.dimensions || judge.dimensions || {};
+  const items = Array.isArray(data.differences) ? data.differences : [];
+  const counts = dualDimensionOrder.reduce((acc, key) => {
+    const status = dimensions[key]?.status || "UNKNOWN";
+    acc[status] = (acc[status] || 0) + 1;
+    return acc;
+  }, {});
+  const checks = [
+    `${counts.MATCH || 0} / ${dualDimensionOrder.length} 个维度一致`,
+    counts.PARTIAL ? `${counts.PARTIAL} 个部分一致` : "",
+    counts.MISMATCH ? `${counts.MISMATCH} 个不一致` : "",
+    counts.UNKNOWN ? `${counts.UNKNOWN} 个待确认` : "",
+    counts.NA ? `${counts.NA} 个不适用` : "",
+  ].filter(Boolean).join(" · ");
+
+  const dimensionCells = dualDimensionOrder.map(key => {
+    const dim = dimensions[key] || {};
+    const status = dim.status || "UNKNOWN";
+    const adv = dualDimAdvantage(dim);
+    const count = items.filter(item => dualDifferenceDimension(item) === key).length;
+    return `<button type="button" class="llm-dim-cell status-${escapeHtml(status)}" data-dual-dim="${escapeHtml(key)}" data-status="${escapeHtml(status)}" data-adv="${escapeHtml(adv.text)}" data-reason="${escapeHtml(dim.reason || "未记录对比说明")}" aria-pressed="false">
+      <span class="llm-dim-name">${escapeHtml(dualDimensionLabels[key] || key)}</span>
+      <span class="llm-dim-status ${escapeHtml(status)}">${escapeHtml(dimensionStatusLabels[status] || status)}</span>
+      ${adv.text ? `<span class="dual-dim-adv adv-${escapeHtml(adv.code)}">${escapeHtml(adv.text)}</span>` : ""}
+      ${count ? `<span class="llm-dim-badge">${count} 项差异</span>` : ""}
+    </button>`;
+  }).join("");
+
+  const diffRows = items.map(item => {
+    const dimKey = dualDifferenceDimension(item);
+    const rawType = String(item.type || item.category || "OTHER");
+    const typeLabel = dualIssueTypeLabels[rawType] || issueTypeLabels[rawType] || rawType;
+    const sev = dualSeverityInfo(item.severity);
+    const coord = item.coordinate && typeof item.coordinate === "object"
+      ? Object.entries(item.coordinate).map(([k, v]) => `${k}：${v}`).join(" · ")
+      : "";
+    const aspectParts = [item.aspect || item.metric || item.field || "", coord].filter(Boolean);
+    const aspectText = aspectParts.join(" · ") || "—";
+    const valA = item.agent_a_value ?? item.a_value ?? item.value_a;
+    const valB = item.agent_b_value ?? item.b_value ?? item.value_b;
+    const explanation = item.explanation || item.detail || item.reason || "未记录说明";
+    const evidence = item.evidence && item.evidence !== explanation
+      ? `<details class="llm-evidence"><summary>查看证据</summary><p>${escapeHtml(item.evidence)}</p></details>`
+      : "";
+    return `<tr data-dual-dimension="${escapeHtml(dimKey)}">
+      <td><span class="llm-issue ${escapeHtml(sev.cls)}">${escapeHtml(typeLabel)}</span></td>
+      <td>${escapeHtml(sev.label)}</td>
+      <td>${escapeHtml(aspectText)}</td>
+      <td>${escapeHtml(comparisonValue(valA))}</td>
+      <td>${escapeHtml(comparisonValue(valB))}</td>
+      <td>${escapeHtml(explanation)}${evidence}</td>
+    </tr>`;
+  }).join("");
+
+  const summaryA = data.agent_a_summary || judge.agent_a_summary || "";
+  const summaryB = data.agent_b_summary || judge.agent_b_summary || "";
+  const meta = [
+    artifact.model,
+    artifact.prompt_version,
+    artifact.created_at ? localTime(artifact.created_at) : "",
+    artifact.latency_ms ? compactDuration(artifact.latency_ms) : "",
+  ].filter(Boolean).join(" · ");
+
+  return `<section class="llm-overall dual-overall verdict-${escapeHtml(verdict)}">
+      <div class="llm-verdict-line">
+        <span class="result-tag ${escapeHtml(verdict)}">${escapeHtml(verdictLabel(verdict))}</span>
+        <span class="consistency-tag ${escapeHtml(consistency)}">一致性：${escapeHtml(consistencyLabel(consistency))}</span>
+        ${overridden ? '<span class="verdict-stamp">平反</span>' : ""}
+        ${data.needs_human_review ? '<span class="dual-review-flag">建议人工复核</span>' : ""}
+        <span class="llm-confidence" title="评估模型返回的判断置信度">模型判断置信度 ${confidence === null || confidence === undefined ? "—" : Math.round(Number(confidence) * 100) + "%"}</span>
+      </div>
+      <p class="llm-check-count">${escapeHtml(checks)} · ${items.length} 项差异</p>
+      <p class="llm-summary">${escapeHtml(data.summary || judge.summary || "无总评说明")}</p>
+      ${overridden ? `<p class="llm-meta">已人工改判结论；以下维度和差异保留自动对比记录。</p>` : ""}
+      ${(summaryA || summaryB) ? `<div class="dual-agent-summaries">
+        <div class="dual-summary-card"><strong>${escapeHtml(agentAName)}（智能体 A）摘要</strong><p>${escapeHtml(summaryA || "无")}</p></div>
+        <div class="dual-summary-card is-b"><strong>${escapeHtml(agentBName)}（智能体 B）摘要</strong><p>${escapeHtml(summaryB || "无")}</p></div>
+      </div>` : ""}
+    </section>
+    <h3 class="llm-section-title">六维对比</h3>
+    <div class="llm-dim-strip dual-dim-strip">${dimensionCells}</div>
+    <p class="llm-dim-note" data-dual-dim-note hidden></p>
+    <section class="llm-detail-section">
+      <div class="llm-detail-heading">
+        <h3 class="llm-section-title">差异明细 <span data-dual-diff-count>${items.length} 项</span></h3>
+        <button type="button" class="btn ghost" data-dual-diff-reset>查看全部</button>
+      </div>
+      ${diffRows
+        ? `<div class="llm-table-scroll" tabindex="0" role="region" aria-label="双智能体差异明细，可横向滚动"><table class="llm-differences dual-differences"><thead><tr><th>差异类型</th><th>严重度</th><th>指标 / 方面</th><th>${escapeHtml(agentAName)}（A）</th><th>${escapeHtml(agentBName)}（B）</th><th>说明</th></tr></thead><tbody>${diffRows}</tbody></table></div>`
+        : ""}
+      <p class="llm-empty" data-dual-diff-empty ${items.length ? "hidden" : ""}>${consistency === "CONSISTENT" ? "双边回答高度一致，未发现明显差异。" : "未记录逐项差异明细，请结合总评与六维说明判断。"}</p>
+    </section>
+    <p class="llm-meta">${escapeHtml(meta || "评估元信息未记录")}</p>`;
+}
+
+function bindDualDiff(panel) {
+  const rows = [...panel.querySelectorAll(".dual-differences tbody tr")];
+  const cells = [...panel.querySelectorAll("[data-dual-dim]")];
+  const dimNote = panel.querySelector("[data-dual-dim-note]");
+  const tableWrap = panel.querySelector(".llm-table-scroll");
+  const countLabel = panel.querySelector("[data-dual-diff-count]");
+  const empty = panel.querySelector("[data-dual-diff-empty]");
+  if (!cells.length) return;
+  if (tableWrap && rows.length === 0) tableWrap.hidden = true;
+  const filter = key => {
+    cells.forEach(cell => cell.setAttribute("aria-pressed", String(cell.dataset.dualDim === key)));
+    rows.forEach(row => { row.hidden = Boolean(key) && row.dataset.dualDimension !== key; });
+    const visible = rows.filter(row => !row.hidden).length;
+    const activeCell = key ? cells.find(item => item.dataset.dualDim === key) : null;
+    const status = activeCell ? activeCell.dataset.status : "";
+    const adv = activeCell ? activeCell.dataset.adv : "";
+    if (countLabel) {
+      countLabel.textContent = key
+        ? (visible ? `${visible} 项 / 全部 ${rows.length} 项` : `无逐项差异（全部 ${rows.length} 项）`)
+        : `${visible} 项`;
+    }
+    if (dimNote) {
+      dimNote.hidden = !activeCell;
+      const head = activeCell ? `${dualDimensionLabels[key] || key}（${dimensionStatusLabels[status] || status}${adv ? ` · ${adv}` : ""}）` : "";
+      dimNote.textContent = activeCell ? `${head}：${activeCell.dataset.reason || "未记录对比说明"}` : "";
+      dimNote.className = "llm-dim-note" + (activeCell ? ` status-${status}` : "");
+    }
+    if (tableWrap) tableWrap.hidden = visible === 0;
+    if (empty) {
+      empty.hidden = visible > 0;
+      if (visible === 0) {
+        if (!key || !activeCell) {
+          empty.textContent = "未记录逐项差异明细，请结合总评与六维说明判断。";
+        } else {
+          const flag = `<span class="llm-diff-flag ${escapeHtml(status)}">${escapeHtml(dualDimensionLabels[key] || key)} · ${escapeHtml(dimensionStatusLabels[status] || status)}</span>`;
+          empty.innerHTML = status === "MATCH"
+            ? `${flag}该维度双边判定为一致，没有逐项差异。`
+            : `${flag}评估未记录该维度的逐项差异，判定依据见上方对比说明。`;
+        }
+      }
+    }
+  };
+  cells.forEach(cell => cell.addEventListener("click", () => filter(cell.getAttribute("aria-pressed") === "true" ? "" : cell.dataset.dualDim)));
+  const resetBtn = panel.querySelector("[data-dual-diff-reset]");
+  if (resetBtn) resetBtn.addEventListener("click", () => filter(""));
+}
+
+const platformSlots = {
+  primary: {
+    slot: "primary",
+    sessionKey: "evaluator.platformSession",
+    defaultLabel: "智能体 A（漏损工作台）",
+    defaultReferer: "/szleakage-workspace/",
+    ids: {
+      card: "platform-card-primary",
+      title: "platform-title-primary",
+      referer: "platform-referer-primary",
+      badge: "platform-badge-primary",
+      loginForm: "platform-login",
+      account: "workbench-account",
+      password: "workbench-password",
+      vcode: "workbench-vcode",
+      captcha: "workbench-captcha",
+      loginSubmit: "workbench-login-submit",
+      captchaRefresh: "workbench-captcha-refresh",
+      savedRow: "workbench-saved-row",
+      savedHint: "workbench-saved-hint",
+      clearSaved: "workbench-clear-saved",
+      remember: "workbench-remember",
+      status: "platform-status",
+      newSession: "new-platform-session",
+      openWorkbench: "open-workbench-session",
+      logout: "workbench-logout",
+      sessionHelp: "platform-session-help",
+      pendingWrap: "pending-platform-sessions",
+      pendingSelect: "pending-platform-session",
+      confirmIdle: "confirm-idle",
+      error: "platform-error",
+    },
+  },
+  secondary: {
+    slot: "secondary",
+    sessionKey: "evaluator.platformSession.secondary",
+    defaultLabel: "智能体 B（通用工作空间）",
+    defaultReferer: "/workspace/",
+    ids: {
+      card: "platform-card-secondary",
+      title: "platform-title-secondary",
+      referer: "platform-referer-secondary",
+      badge: "platform-badge-secondary",
+      loginForm: "platform-login-secondary",
+      account: "workbench-account-secondary",
+      password: "workbench-password-secondary",
+      vcode: "workbench-vcode-secondary",
+      captcha: "workbench-captcha-secondary",
+      loginSubmit: "workbench-login-submit-secondary",
+      captchaRefresh: "workbench-captcha-refresh-secondary",
+      savedRow: "workbench-saved-row-secondary",
+      savedHint: "workbench-saved-hint-secondary",
+      clearSaved: "workbench-clear-saved-secondary",
+      remember: "workbench-remember-secondary",
+      status: "platform-status-secondary",
+      newSession: "new-platform-session-secondary",
+      openWorkbench: "open-workbench-session-secondary",
+      logout: "workbench-logout-secondary",
+      sessionHelp: "platform-session-help-secondary",
+      pendingWrap: "pending-platform-sessions-secondary",
+      pendingSelect: "pending-platform-session-secondary",
+      confirmIdle: "confirm-idle-secondary",
+      error: "platform-error-secondary",
+      templateRow: "platform-template-row-secondary",
+      templateSelect: "platform-template-secondary",
+      templateRefresh: "platform-template-refresh-secondary",
+      templateNote: "platform-template-note-secondary",
+    },
+  },
+};
+
+const slotUi = {
+  primary: {
+    busy: false,
+    creationRequestId: null,
+    challengeId: null,
+    captchaLoading: false,
+    accountPrefilled: false,
+    lastSavedAccount: "",
+  },
+  secondary: {
+    busy: false,
+    creationRequestId: null,
+    challengeId: null,
+    captchaLoading: false,
+    accountPrefilled: false,
+    lastSavedAccount: "",
+    templates: [],
+    templatesLoading: false,
+    templatesLoadedFor: null,
+    selectedTemplateId: "",
+    selectedTemplateName: "",
+    templateChangedAfterSession: false,
+  },
+};
+
 let platformState = null;
 let platformBusy = false;
-let creationRequestId = null;
-let loginChallengeId = null;
-let captchaLoading = false;
+let currentRunMode = "sql_benchmark";
+let agentBNameDirty = false;
 
-function platformPendingSessions(platform) {
-  return Array.isArray(platform.pending_sessions) ? platform.pending_sessions : [];
+function slotEl(slot, key) {
+  const id = platformSlots[slot]?.ids?.[key];
+  return id ? document.getElementById(id) : null;
+}
+
+function backendSupportsSlots(platform = platformState) {
+  return Boolean(platform && platform.slots && typeof platform.slots === "object");
+}
+
+function getSlotState(slot, platform = platformState) {
+  if (!platform) return null;
+  if (platform.slots && platform.slots[slot]) return platform.slots[slot];
+  if (slot === "primary") {
+    return {
+      slot: "primary",
+      label: platformSlots.primary.defaultLabel,
+      referer: platformSlots.primary.defaultReferer,
+      supports_template_selection: false,
+      connected: Boolean(platform.connected),
+      account_name: platform.account_name || null,
+      saved_account: platform.saved_account || null,
+      selected_session: platform.selected_session || null,
+      pending_sessions: Array.isArray(platform.pending_sessions) ? platform.pending_sessions : [],
+      blocked: Boolean(platform.blocked),
+    };
+  }
+  return null;
+}
+
+function slotPendingSessions(slotData) {
+  return Array.isArray(slotData?.pending_sessions) ? slotData.pending_sessions : [];
 }
 
 function platformStatusMatchesBackend(platform) {
   return typeof platform.password_login_available === "boolean"
-    && Array.isArray(platform.pending_sessions);
+    && (Array.isArray(platform.pending_sessions) || Boolean(platform.slots));
 }
 
 function platformSessionLabel(ref) {
-  return `测评-${ref.slice(0, 8)}`;
+  return `测评-${String(ref || "").slice(0, 8)}`;
 }
 
-function paintPlatformStatus() {
+function isSlotReady(slot, platform = platformState) {
+  if (!platform) return false;
+  if (!platform.enabled) return slot === "primary";
+  const data = getSlotState(slot, platform);
+  return Boolean(data && data.connected && data.selected_session && !data.blocked);
+}
+
+function defaultAgentBName() {
+  const secondary = getSlotState("secondary");
+  return slotUi.secondary.selectedTemplateName
+    || secondary?.saved_account?.selected_template_name
+    || "通用工作空间（B）";
+}
+
+function syncSlotSavedPasswordUi(slot) {
+  const data = getSlotState(slot);
+  const ui = slotUi[slot];
+  const accountNode = slotEl(slot, "account");
+  const passwordNode = slotEl(slot, "password");
+  const savedRow = slotEl(slot, "savedRow");
+  const savedHint = slotEl(slot, "savedHint");
+  const clearSaved = slotEl(slot, "clearSaved");
+  if (!accountNode || !passwordNode) return;
+
+  const saved = data?.saved_account || null;
+  const savedAccount = String(saved?.account || "").trim();
+  const hasSaved = Boolean(saved?.has_saved_password && savedAccount);
+
+  if (!data?.connected && hasSaved) {
+    if (!ui.accountPrefilled || (ui.lastSavedAccount && ui.lastSavedAccount !== savedAccount)) {
+      if (!accountNode.value.trim() || accountNode.value.trim() === ui.lastSavedAccount) {
+        accountNode.value = savedAccount;
+      }
+      ui.accountPrefilled = true;
+      ui.lastSavedAccount = savedAccount;
+    }
+  } else if (!hasSaved) {
+    ui.lastSavedAccount = "";
+  }
+
+  const currentAccount = accountNode.value.trim();
+  const canReuseSaved = hasSaved && currentAccount === savedAccount;
+  passwordNode.required = !canReuseSaved;
+  passwordNode.placeholder = canReuseSaved
+    ? "已保留上次密码，留空即直接复用；输入新密码可更新"
+    : "请输入密码";
+
+  if (savedRow) savedRow.hidden = !hasSaved;
+  if (savedHint) savedHint.hidden = !canReuseSaved;
+  if (clearSaved) clearSaved.hidden = !hasSaved;
+}
+
+function paintSecondaryTemplateUi() {
+  const data = getSlotState("secondary");
+  const ui = slotUi.secondary;
+  const row = slotEl("secondary", "templateRow");
+  const select = slotEl("secondary", "templateSelect");
+  const refreshBtn = slotEl("secondary", "templateRefresh");
+  const note = slotEl("secondary", "templateNote");
+  if (!row || !select) return;
+
+  const show = Boolean(
+    platformState?.enabled
+    && data
+    && data.connected
+    && data.supports_template_selection !== false
+  );
+  row.hidden = !show;
+  if (!show) return;
+
+  select.disabled = platformBusy || ui.busy || ui.templatesLoading || Boolean(platformState?.active);
+  if (refreshBtn) refreshBtn.disabled = platformBusy || ui.busy || ui.templatesLoading || Boolean(platformState?.active);
+
+  if (note) {
+    if (ui.templatesLoading) {
+      note.textContent = "正在拉取通用工作空间智能体列表…";
+      note.hidden = false;
+    } else if (ui.templateChangedAfterSession && data?.selected_session) {
+      const label = ui.selectedTemplateName || "默认通用对话（不指定模板）";
+      note.textContent = `已切换目标智能体为「${label}」，建议点击「新建测试会话」使新选择生效。`;
+      note.hidden = false;
+    } else {
+      const activeTemplate = ui.templates.find(item => item.id === ui.selectedTemplateId);
+      const desc = activeTemplate?.description || (activeTemplate?.model_code ? `模型代码：${activeTemplate.model_code}` : "");
+      note.textContent = desc;
+      note.hidden = !desc;
+    }
+  }
+}
+
+function paintSlotStatus(slot) {
   const platform = platformState;
-  if (!platform) return;
-  const {
-    enabled, active, blocked, connected, password_login_available: passwordLoginAvailable,
-    selected_session: selected
-  } = platform;
+  const card = slotEl(slot, "card");
+  if (!platform || !card) return;
+  const data = getSlotState(slot, platform);
+  const ui = slotUi[slot];
+  if (!data) {
+    card.hidden = true;
+    return;
+  }
+  card.hidden = false;
+
+  const {enabled, active, password_login_available: passwordLoginAvailable} = platform;
   const currentBackend = platformStatusMatchesBackend(platform);
-  const pendingSessions = platformPendingSessions(platform);
+  const connected = Boolean(data.connected);
+  const selected = data.selected_session || null;
+  const blocked = Boolean(data.blocked || selected?.blocked);
+  const pendingSessions = slotPendingSessions(data);
+  const busy = platformBusy || ui.busy;
+
+  const titleEl = slotEl(slot, "title");
+  if (titleEl && data.label) titleEl.textContent = data.label;
+  const refererEl = slotEl(slot, "referer");
+  if (refererEl && data.referer) refererEl.textContent = data.referer;
+
+  const badgeEl = slotEl(slot, "badge");
+  if (badgeEl) {
+    badgeEl.className = "platform-badge";
+    if (!currentBackend) {
+      badgeEl.textContent = "版本不一致";
+      badgeEl.classList.add("is-blocked");
+    } else if (!enabled) {
+      badgeEl.textContent = "普通 HTTP";
+    } else if (blocked) {
+      badgeEl.textContent = "待确认";
+      badgeEl.classList.add("is-blocked");
+    } else if (connected && selected) {
+      badgeEl.textContent = "会话就绪";
+      badgeEl.classList.add("is-ready");
+    } else if (connected) {
+      badgeEl.textContent = "已登录 · 待建会话";
+      badgeEl.classList.add("is-connected");
+    } else {
+      badgeEl.textContent = "未登录";
+    }
+  }
+
   let sessionLabel = "请先新建测试会话";
   if (selected) {
     const stateLabel = blocked ? "状态待确认" : selected.awaiting_first_question ? "任务已创建，待首问" : "会话就绪";
     sessionLabel = `${platformSessionLabel(selected.ref)} · ${stateLabel}`;
   }
   if (active) sessionLabel = "测试会话创建中或测评运行中";
-  const current = connected ? `智能体账号 ${platform.account_name} · ${sessionLabel}` :
-    passwordLoginAvailable ? "请登录被授权的业务平台账号" : "尚未连接业务平台";
-  document.getElementById("platform-status").textContent = !currentBackend
-    ? "测评服务版本不一致，请重启服务"
-    : enabled ? current : "真实接口 · 普通 HTTP";
+  const current = connected
+    ? `智能体账号 ${data.account_name || "已连接"} · ${sessionLabel}`
+    : (passwordLoginAvailable ? "请登录被授权的业务平台账号" : "尚未连接业务平台");
+  const statusEl = slotEl(slot, "status");
+  if (statusEl) {
+    statusEl.textContent = !currentBackend
+      ? "测评服务版本不一致，请重启服务"
+      : (enabled ? current : "真实接口 · 普通 HTTP");
+  }
 
-  const newSession = document.getElementById("new-platform-session");
-  newSession.hidden = !enabled || !connected;
-  newSession.disabled = !currentBackend || platformBusy || active || !connected;
-  const openWorkbench = document.getElementById("open-workbench-session");
+  const newSession = slotEl(slot, "newSession");
+  if (newSession) {
+    newSession.hidden = !enabled || !connected;
+    newSession.disabled = !currentBackend || busy || active || !connected;
+  }
+  const openWorkbench = slotEl(slot, "openWorkbench");
   const workbenchUrl = selected?.workbench_url;
   const workbenchSessionReady = Boolean(workbenchUrl && !selected?.awaiting_first_question);
-  openWorkbench.hidden = !workbenchSessionReady;
-  if (workbenchUrl) openWorkbench.href = workbenchUrl;
-  document.getElementById("platform-session-help").hidden = !workbenchSessionReady;
-  document.getElementById("new-run").disabled = !currentBackend || platformBusy || active || (enabled && (!connected || !selected || blocked));
-  const login = document.getElementById("platform-login");
-  login.hidden = !currentBackend || !enabled || !passwordLoginAvailable || connected;
-  document.getElementById("workbench-logout").hidden = !currentBackend || !enabled || !connected;
-  document.getElementById("workbench-login-submit").disabled = !currentBackend || platformBusy || captchaLoading || !loginChallengeId;
-  document.getElementById("workbench-captcha-refresh").disabled = !currentBackend || platformBusy || captchaLoading;
+  if (openWorkbench) {
+    openWorkbench.hidden = !workbenchSessionReady;
+    if (workbenchUrl) openWorkbench.href = workbenchUrl;
+  }
+  const helpEl = slotEl(slot, "sessionHelp");
+  if (helpEl) helpEl.hidden = !workbenchSessionReady;
 
-  const select = document.getElementById("pending-platform-session");
-  const oldValue = select.value;
-  select.replaceChildren(...pendingSessions.map(session => new Option(
-    `${platformSessionLabel(session.ref)}${session.run_id ? ` · ${session.run_id}` : ""}`, session.ref)));
-  if (pendingSessions.some(session => session.ref === oldValue)) select.value = oldValue;
-  document.getElementById("pending-platform-sessions").hidden = !pendingSessions.length;
-  document.getElementById("confirm-idle").disabled = !currentBackend || platformBusy || active;
+  const loginForm = slotEl(slot, "loginForm");
+  if (loginForm) loginForm.hidden = !currentBackend || !enabled || !passwordLoginAvailable || connected;
+  const logoutBtn = slotEl(slot, "logout");
+  if (logoutBtn) {
+    logoutBtn.hidden = !currentBackend || !enabled || !connected;
+    logoutBtn.disabled = busy || Boolean(active);
+  }
+  const submitBtn = slotEl(slot, "loginSubmit");
+  if (submitBtn) submitBtn.disabled = !currentBackend || busy || ui.captchaLoading || !ui.challengeId;
+  const refreshCaptchaBtn = slotEl(slot, "captchaRefresh");
+  if (refreshCaptchaBtn) refreshCaptchaBtn.disabled = !currentBackend || busy || ui.captchaLoading;
+
+  syncSlotSavedPasswordUi(slot);
+
+  const select = slotEl(slot, "pendingSelect");
+  const pendingWrap = slotEl(slot, "pendingWrap");
+  const confirmIdleBtn = slotEl(slot, "confirmIdle");
+  if (select && pendingWrap && confirmIdleBtn) {
+    const oldValue = select.value;
+    select.replaceChildren(...pendingSessions.map(session => new Option(
+      `${platformSessionLabel(session.ref)}${session.run_id ? ` · ${session.run_id}` : ""}`, session.ref)));
+    if (pendingSessions.some(session => session.ref === oldValue)) select.value = oldValue;
+    pendingWrap.hidden = !pendingSessions.length;
+    confirmIdleBtn.disabled = !currentBackend || busy || Boolean(active);
+  }
+
+  if (slot === "secondary") paintSecondaryTemplateUi();
+}
+
+function paintPlatformStatus() {
+  const platform = platformState;
+  if (!platform) return;
+  const grid = document.getElementById("platform-grid");
+  const hasSecondary = Boolean(getSlotState("secondary", platform));
+  if (grid) grid.classList.toggle("single-slot", !hasSecondary);
+
+  paintSlotStatus("primary");
+  paintSlotStatus("secondary");
+
+  const currentBackend = platformStatusMatchesBackend(platform);
+  const anyBusy = platformBusy || slotUi.primary.busy || slotUi.secondary.busy;
+  const primaryReady = isSlotReady("primary", platform);
+  const dualReady = primaryReady && isSlotReady("secondary", platform);
+  const newRunBtn = document.getElementById("new-run");
+  if (newRunBtn) {
+    newRunBtn.disabled = !currentBackend || anyBusy || Boolean(platform.active) || (!primaryReady && !dualReady);
+  }
+  if (document.getElementById("dialog")?.classList.contains("show")) {
+    applyCreateRunUi();
+  }
+}
+
+async function loadSecondaryTemplates(force = false) {
+  const secondary = getSlotState("secondary");
+  const ui = slotUi.secondary;
+  if (!platformState?.enabled || !secondary?.connected || secondary.supports_template_selection === false) return;
+  const accountKey = secondary.account_name || "__connected__";
+  if (!force && (ui.templatesLoading || ui.templatesLoadedFor === accountKey)) return;
+
+  const errorBox = slotEl("secondary", "error");
+  ui.templatesLoading = true;
+  paintSecondaryTemplateUi();
+  try {
+    const data = await api("/api/platform/templates?slot=secondary");
+    const templates = Array.isArray(data.templates) ? data.templates : [];
+    ui.templates = templates;
+    ui.templatesLoadedFor = accountKey;
+    ui.selectedTemplateId = data.selected_template_id || "";
+    ui.selectedTemplateName = data.selected_template_name || "";
+
+    const select = slotEl("secondary", "templateSelect");
+    if (select) {
+      const options = [new Option("默认通用对话（不指定模板）", "")];
+      templates.forEach(item => {
+        const label = item.model_code ? `${item.name} (${item.model_code})` : item.name;
+        options.push(new Option(label, item.id));
+      });
+      if (ui.selectedTemplateId && !templates.some(item => item.id === ui.selectedTemplateId)) {
+        options.push(new Option(ui.selectedTemplateName || ui.selectedTemplateId, ui.selectedTemplateId));
+      }
+      select.replaceChildren(...options);
+      select.value = ui.selectedTemplateId;
+    }
+    if (!agentBNameDirty) {
+      const inputB = document.getElementById("agent-b-name");
+      if (inputB) inputB.value = defaultAgentBName();
+    }
+  } catch (error) {
+    if (errorBox) errorBox.textContent = `获取智能体列表失败：${error.message}`;
+  } finally {
+    ui.templatesLoading = false;
+    paintSecondaryTemplateUi();
+  }
+}
+
+async function selectSecondaryTemplate() {
+  const select = slotEl("secondary", "templateSelect");
+  const errorBox = slotEl("secondary", "error");
+  if (!select) return;
+  const ui = slotUi.secondary;
+  const templateId = select.value || "";
+  const chosen = ui.templates.find(item => item.id === templateId);
+  const templateName = chosen ? chosen.name : "";
+  if (errorBox) errorBox.textContent = "";
+  ui.busy = true;
+  paintSecondaryTemplateUi();
+  try {
+    await api("/api/platform/template", {
+      method: "POST",
+      body: JSON.stringify({slot: "secondary", template_id: templateId, template_name: templateName}),
+    });
+    ui.selectedTemplateId = templateId;
+    ui.selectedTemplateName = templateName;
+    if (getSlotState("secondary")?.selected_session) {
+      ui.templateChangedAfterSession = true;
+    }
+    if (!agentBNameDirty) {
+      const inputB = document.getElementById("agent-b-name");
+      if (inputB) inputB.value = defaultAgentBName();
+    }
+  } catch (error) {
+    if (errorBox) errorBox.textContent = error.message;
+    select.value = ui.selectedTemplateId || "";
+  } finally {
+    ui.busy = false;
+    paintPlatformStatus();
+  }
 }
 
 async function refreshPlatformStatus() {
-  const ref = sessionStorage.getItem(platformSessionKey);
-  const query = ref ? `?${new URLSearchParams({session_ref: ref})}` : "";
+  const params = new URLSearchParams();
+  const primaryRef = sessionStorage.getItem(platformSlots.primary.sessionKey);
+  const secondaryRef = sessionStorage.getItem(platformSlots.secondary.sessionKey);
+  if (primaryRef) params.set("session_ref", primaryRef);
+  if (secondaryRef) params.set("secondary_session_ref", secondaryRef);
+  const query = params.toString() ? `?${params.toString()}` : "";
   platformState = await api(`/api/platform/status${query}`);
-  if (ref && platformState.connected && !platformState.selected_session) {
-    sessionStorage.removeItem(platformSessionKey);
-    creationRequestId = null;
+
+  for (const slot of ["primary", "secondary"]) {
+    const cfg = platformSlots[slot];
+    const ui = slotUi[slot];
+    const data = getSlotState(slot, platformState);
+    const storedRef = sessionStorage.getItem(cfg.sessionKey);
+    if (storedRef && data?.connected && !data.selected_session) {
+      sessionStorage.removeItem(cfg.sessionKey);
+      ui.creationRequestId = null;
+    }
   }
+
+  const secondary = getSlotState("secondary", platformState);
+  if (secondary?.connected) {
+    if (secondary.saved_account?.selected_template_id && !slotUi.secondary.selectedTemplateId) {
+      slotUi.secondary.selectedTemplateId = secondary.saved_account.selected_template_id;
+      slotUi.secondary.selectedTemplateName = secondary.saved_account.selected_template_name || "";
+    }
+  } else {
+    slotUi.secondary.templatesLoadedFor = null;
+    slotUi.secondary.templates = [];
+    slotUi.secondary.templateChangedAfterSession = false;
+  }
+
   paintPlatformStatus();
+
+  if (secondary?.connected && secondary.supports_template_selection !== false) {
+    loadSecondaryTemplates(false);
+  }
 }
 
-async function refreshPlatformCaptcha() {
-  if (captchaLoading || !platformState?.password_login_available) return;
-  const image = document.getElementById("workbench-captcha");
-  const code = document.getElementById("workbench-vcode");
-  captchaLoading = true;
-  loginChallengeId = null;
+async function refreshSlotCaptcha(slot) {
+  const ui = slotUi[slot];
+  const data = getSlotState(slot);
+  if (ui.captchaLoading || !platformState?.password_login_available || !data) return;
+  const image = slotEl(slot, "captcha");
+  const code = slotEl(slot, "vcode");
+  if (!image || !code) return;
+  ui.captchaLoading = true;
+  ui.challengeId = null;
   image.removeAttribute("src");
   code.value = "";
   paintPlatformStatus();
   try {
-    const challenge = await api("/api/platform/auth/captcha");
-    loginChallengeId = challenge.challenge_id;
+    const url = backendSupportsSlots()
+      ? `/api/platform/auth/captcha?slot=${encodeURIComponent(slot)}`
+      : "/api/platform/auth/captcha";
+    const challenge = await api(url);
+    ui.challengeId = challenge.challenge_id;
     image.src = challenge.image;
   } finally {
-    captchaLoading = false;
+    ui.captchaLoading = false;
     paintPlatformStatus();
   }
 }
 
-async function showPlatformCaptcha() {
-  const errorBox = document.getElementById("platform-error");
-  errorBox.textContent = "";
+async function showSlotCaptcha(slot) {
+  const errorBox = slotEl(slot, "error");
+  if (errorBox) errorBox.textContent = "";
   try {
-    await refreshPlatformCaptcha();
+    await refreshSlotCaptcha(slot);
   } catch (error) {
-    errorBox.textContent = error.message;
+    if (errorBox) errorBox.textContent = error.message;
   }
 }
 
-async function loginWorkbenchAccount(event) {
+async function loginSlotAccount(slot, event) {
   event?.preventDefault();
-  if (!loginChallengeId) {
-    await refreshPlatformCaptcha();
+  const ui = slotUi[slot];
+  if (!ui.challengeId) {
+    await showSlotCaptcha(slot);
     return;
   }
-  const accountNode = document.getElementById("workbench-account");
-  const passwordNode = document.getElementById("workbench-password");
-  const codeNode = document.getElementById("workbench-vcode");
-  const errorBox = document.getElementById("platform-error");
-  errorBox.textContent = "";
-  const payload = {
-    challenge_id: loginChallengeId,
-    account: accountNode.value,
-    password: passwordNode.value,
-    verification_code: codeNode.value,
-  };
-  platformBusy = true;
+  const accountNode = slotEl(slot, "account");
+  const passwordNode = slotEl(slot, "password");
+  const codeNode = slotEl(slot, "vcode");
+  const rememberNode = slotEl(slot, "remember");
+  const errorBox = slotEl(slot, "error");
+  if (errorBox) errorBox.textContent = "";
+
+  const data = getSlotState(slot);
+  const saved = data?.saved_account || null;
+  const account = accountNode.value.trim();
+  const rawPassword = passwordNode.value;
+  const useSavedPassword = Boolean(saved?.has_saved_password && account === String(saved.account || "").trim() && rawPassword === "");
+  const rememberCredentials = rememberNode ? Boolean(rememberNode.checked) : true;
+  if (!useSavedPassword && !rawPassword) {
+    if (errorBox) errorBox.textContent = "请输入密码";
+    passwordNode.focus();
+    return;
+  }
+
+  const supportsSlots = backendSupportsSlots() || platformState?.saved_account !== undefined;
+  const payload = supportsSlots
+    ? {
+      slot,
+      challenge_id: ui.challengeId,
+      account,
+      password: useSavedPassword ? "" : rawPassword,
+      verification_code: codeNode.value.trim(),
+      use_saved_password: useSavedPassword,
+      remember_credentials: rememberCredentials,
+    }
+    : {
+      challenge_id: ui.challengeId,
+      account,
+      password: rawPassword,
+      verification_code: codeNode.value.trim(),
+    };
+
+  ui.busy = true;
   paintPlatformStatus();
   try {
     await api("/api/platform/auth/login", {method: "POST", body: JSON.stringify(payload)});
-    sessionStorage.removeItem(platformSessionKey);
-    creationRequestId = null;
+    sessionStorage.removeItem(platformSlots[slot].sessionKey);
+    ui.creationRequestId = null;
     passwordNode.value = "";
     codeNode.value = "";
-    loginChallengeId = null;
+    ui.challengeId = null;
+    if (slot === "secondary") {
+      ui.templatesLoadedFor = null;
+      ui.templateChangedAfterSession = false;
+    }
     await refreshPlatformStatus();
   } catch (error) {
-    errorBox.textContent = error.message;
-    loginChallengeId = null;
-    await refreshPlatformCaptcha().catch(() => {});
+    if (errorBox) errorBox.textContent = error.message;
+    ui.challengeId = null;
+    await refreshSlotCaptcha(slot).catch(() => {});
     throw error;
   } finally {
     payload.password = "";
     passwordNode.value = "";
-    platformBusy = false;
+    ui.busy = false;
     paintPlatformStatus();
   }
 }
 
-async function logoutWorkbenchAccount() {
-  await api("/api/platform/auth/logout", {method: "POST", body: "{}"});
-  sessionStorage.removeItem(platformSessionKey);
-  creationRequestId = null;
+async function logoutSlotAccount(slot) {
+  const ui = slotUi[slot];
+  const body = backendSupportsSlots() ? {slot, clear_saved: false} : {};
+  await api("/api/platform/auth/logout", {method: "POST", body: JSON.stringify(body)});
+  sessionStorage.removeItem(platformSlots[slot].sessionKey);
+  ui.creationRequestId = null;
+  ui.challengeId = null;
+  ui.accountPrefilled = false;
+  if (slot === "secondary") {
+    ui.templatesLoadedFor = null;
+    ui.templates = [];
+    ui.templateChangedAfterSession = false;
+  }
   await refreshPlatformStatus();
-  document.getElementById("workbench-password").value = "";
-  document.getElementById("workbench-vcode").value = "";
+  const passwordNode = slotEl(slot, "password");
+  const codeNode = slotEl(slot, "vcode");
+  if (passwordNode) passwordNode.value = "";
+  if (codeNode) codeNode.value = "";
 }
 
-async function platformAction(action) {
-  if (platformBusy) return;
+async function clearSlotSavedCredentials(slot) {
+  if (!confirm("确定清除本机保留的该平台账号与密码？清除后下次登录需重新输入密码。")) return;
+  const ui = slotUi[slot];
+  const errorBox = slotEl(slot, "error");
+  if (errorBox) errorBox.textContent = "";
+  ui.busy = true;
+  paintPlatformStatus();
+  try {
+    await api("/api/platform/auth/clear-saved", {method: "POST", body: JSON.stringify({slot})});
+    ui.accountPrefilled = false;
+    ui.lastSavedAccount = "";
+    const passwordNode = slotEl(slot, "password");
+    if (passwordNode) passwordNode.value = "";
+    await refreshPlatformStatus();
+  } catch (error) {
+    if (errorBox) errorBox.textContent = error.message;
+  } finally {
+    ui.busy = false;
+    paintPlatformStatus();
+  }
+}
+
+async function platformSlotAction(slot, action) {
+  const ui = slotUi[slot];
+  if (platformBusy || ui.busy) return;
   platformBusy = true;
-  const errorBox = document.getElementById("platform-error");
-  errorBox.textContent = "";
+  const errorBox = slotEl(slot, "error");
+  if (errorBox) errorBox.textContent = "";
   paintPlatformStatus();
   try {
     await action();
   } catch (error) {
-    errorBox.textContent = error.message;
+    if (errorBox) errorBox.textContent = error.message;
   } finally {
     try { await refreshPlatformStatus(); }
-    catch (error) { if (!errorBox.textContent) errorBox.textContent = error.message; }
+    catch (error) { if (errorBox && !errorBox.textContent) errorBox.textContent = error.message; }
     platformBusy = false;
-    if (platformState?.password_login_available && !platformState.connected && !loginChallengeId) {
-      await refreshPlatformCaptcha().catch(() => {});
+    const data = getSlotState(slot);
+    if (platformState?.password_login_available && data && !data.connected && !ui.challengeId) {
+      await refreshSlotCaptcha(slot).catch(() => {});
     }
     paintPlatformStatus();
   }
 }
 
-async function createPlatformSession() {
-  if (!creationRequestId) {
+async function createSlotSession(slot) {
+  const ui = slotUi[slot];
+  const cfg = platformSlots[slot];
+  if (!ui.creationRequestId) {
     const bytes = crypto.getRandomValues(new Uint8Array(16));
-    creationRequestId = Array.from(bytes, byte => byte.toString(16).padStart(2, "0")).join("");
+    ui.creationRequestId = Array.from(bytes, byte => byte.toString(16).padStart(2, "0")).join("");
   }
-  document.getElementById("platform-status").textContent = "正在准备测试会话";
+  const statusEl = slotEl(slot, "status");
+  if (statusEl) statusEl.textContent = "正在准备测试会话";
+  const body = backendSupportsSlots() ? {request_id: ui.creationRequestId, slot} : {request_id: ui.creationRequestId};
+  if (slot === "secondary" && slotUi.secondary.selectedTemplateId) {
+    body.template_id = slotUi.secondary.selectedTemplateId;
+  }
   try {
     const created = await api("/api/platform/sessions", {
       method: "POST",
-      body: JSON.stringify({request_id: creationRequestId}),
+      body: JSON.stringify(body),
     });
-    sessionStorage.setItem(platformSessionKey, created.ref);
-    creationRequestId = null;
+    sessionStorage.setItem(cfg.sessionKey, created.ref);
+    ui.creationRequestId = null;
+    if (slot === "secondary") ui.templateChangedAfterSession = false;
   } catch (error) {
     // Reuse the ID if the local connection dropped before returning an outcome.
-    if (error.code && error.code !== "live_run_active") creationRequestId = null;
+    if (error.code && error.code !== "live_run_active") ui.creationRequestId = null;
     throw error;
   }
 }
 
+async function confirmSlotIdle(slot) {
+  const select = slotEl(slot, "pendingSelect");
+  const data = getSlotState(slot);
+  if (!select || !data) return;
+  const value = select.value;
+  const session = slotPendingSessions(data).find(item => item.ref === value);
+  if (!session) return;
+  const label = platformSessionLabel(session.ref);
+  const remote = session.session_id ? `会话 ${session.session_id}` : `任务 ${session.task_id}`;
+  if (!confirm(`已在业务网页确认「${label}」（${remote}）没有执行中的任务？`)) return;
+  const body = {confirmed_idle: true, session_ref: session.ref, run_id: session.run_id};
+  if (backendSupportsSlots()) body.slot = slot;
+  return platformSlotAction(slot, () => api("/api/platform/confirm-idle", {
+    method: "POST",
+    body: JSON.stringify(body),
+  }));
+}
+
 async function renderPlatformControls() {
   await refreshPlatformStatus();
-  if (platformState?.password_login_available && !platformState.connected && !loginChallengeId) {
-    await showPlatformCaptcha();
+  const tasks = [];
+  for (const slot of ["primary", "secondary"]) {
+    const data = getSlotState(slot);
+    const ui = slotUi[slot];
+    if (platformState?.password_login_available && data && !data.connected && !ui.challengeId) {
+      tasks.push(showSlotCaptcha(slot));
+    }
   }
+  if (tasks.length) await Promise.all(tasks);
 }
 
 async function renderHealth() {
   const health = await api("/api/health");
   document.getElementById("health").innerHTML = `
     <div class="grid metrics">
-      <div><div class="label">黄金集</div><strong>${health.golden}</strong></div>
-      <div><div class="label">本地存储</div><strong>${health.storage}</strong></div>
-      <div><div class="label">数据库 / 智能体</div><strong>${health.database}</strong> / ${health.agent}</div>
-      <div><div class="label">评估 LLM</div><strong>${health.evaluator_llm || "—"}</strong></div>
+      <div><div class="label">黄金集</div><strong>${escapeHtml(health.golden)}</strong></div>
+      <div><div class="label">本地存储</div><strong>${escapeHtml(health.storage)}</strong></div>
+      <div><div class="label">数据库 / 智能体</div><strong>${escapeHtml(health.database)}</strong> / ${escapeHtml(health.agent)}</div>
+      <div><div class="label">评估 LLM</div><strong>${escapeHtml(health.evaluator_llm || "—")}</strong></div>
     </div>`;
+}
+
+function runModeBadge(mode) {
+  if (mode === "dual_agent") return '<span class="mode-badge mode-dual">双智能体</span>';
+  if (mode === "report") return '<span class="mode-badge mode-report">报告</span>';
+  return '<span class="mode-badge mode-sql">SQL 核验</span>';
+}
+
+function dualRunWinnerBrief(h, s) {
+  const wc = h.winner_counts || s.winner_counts || null;
+  if (wc && typeof wc === "object") {
+    const a = wc.A_WIN ?? 0;
+    const b = wc.B_WIN ?? 0;
+    const tie = wc.TIE_CONSISTENT ?? 0;
+    const poor = wc.BOTH_POOR ?? 0;
+    return `A ${a} · B ${b} · 平 ${tie}${poor ? ` · 双差 ${poor}` : ""}`;
+  }
+  if (h.a_win_rate !== undefined || h.b_win_rate !== undefined) {
+    return `A ${pct(h.a_win_rate)} · B ${pct(h.b_win_rate)}`;
+  }
+  return pct(h.assessability ?? s.assessability_rate);
 }
 
 async function renderRunList() {
@@ -564,20 +1336,38 @@ async function renderRunList() {
     box.innerHTML = `<div class="empty">还没有测评批次。</div>`;
     return;
   }
-  box.innerHTML = `<table><thead><tr><th>运行编号</th><th>状态</th><th>通过率</th><th>准确率</th><th>可评估率</th><th></th></tr></thead><tbody>${
+  box.innerHTML = `<table><thead><tr><th>运行编号</th><th>模式</th><th>状态</th><th>通过率 / 双边完成</th><th>准确率 / 一致率</th><th>可评估率 / 胜负简报</th><th></th></tr></thead><tbody>${
     runs.map(r => {
       const s = r.summary || {};
       const h = s.headline_metrics || {};
-      return `<tr class="clickable" data-id="${r.run_id}"><td>${r.run_id}</td><td>${stamp(r.status)}</td><td class="num">${pct(h.pass_rate ?? s.case_pass_rate)}</td><td class="num">${pct(h.accuracy ?? s.numeric_accuracy)}</td><td class="num">${pct(h.assessability ?? s.assessability_rate)}</td><td><a href="/runs/${r.run_id}">打开</a></td></tr>`;
+      const mode = r.run_mode || h.run_mode || h.mode || (r.secondary_agent_name ? "dual_agent" : "sql_benchmark");
+      const isDual = mode === "dual_agent";
+      const runSub = isDual && r.secondary_agent_name
+        ? `<span class="run-agents-sub">${escapeHtml(r.agent_name || "A")} vs ${escapeHtml(r.secondary_agent_name)}</span>`
+        : "";
+      const col1 = isDual ? pct(h.both_completed_rate ?? h.pass_rate ?? s.case_pass_rate) : pct(h.pass_rate ?? s.case_pass_rate);
+      const col2 = isDual ? pct(h.consistency_rate ?? h.accuracy ?? s.numeric_accuracy) : pct(h.accuracy ?? s.numeric_accuracy);
+      const col3 = isDual ? dualRunWinnerBrief(h, s) : pct(h.assessability ?? s.assessability_rate);
+      const encodedId = encodeURIComponent(r.run_id);
+      return `<tr class="clickable" data-id="${escapeHtml(r.run_id)}">
+        <td><span class="run-id-cell"><span>${escapeHtml(r.run_id)}</span>${runSub}</span></td>
+        <td>${runModeBadge(mode)}</td>
+        <td>${stamp(r.status)}</td>
+        <td class="num">${escapeHtml(col1)}</td>
+        <td class="num">${escapeHtml(col2)}</td>
+        <td class="num">${escapeHtml(col3)}</td>
+        <td><a href="/runs/${encodedId}">打开</a></td>
+      </tr>`;
     }).join("")
   }</tbody></table>`;
-  box.querySelectorAll("tr.clickable").forEach(tr => tr.addEventListener("click", () => location.href = "/runs/" + tr.dataset.id));
+  box.querySelectorAll("tr.clickable").forEach(tr => tr.addEventListener("click", () => location.href = "/runs/" + encodeURIComponent(tr.dataset.id)));
 }
 
 function renderIndex() {
   return Promise.all([
     renderPlatformControls().catch(error => {
-      document.getElementById("platform-error").textContent = error.message;
+      const box = slotEl("primary", "error");
+      if (box) box.textContent = error.message;
     }),
     renderHealth().catch(error => {
       document.getElementById("health").textContent = `无法加载服务状态：${error.message}`;
@@ -588,11 +1378,29 @@ function renderIndex() {
   ]);
 }
 
+function setRunMode(mode) {
+  currentRunMode = mode;
+  document.querySelectorAll("#run-mode-switch [data-run-mode]").forEach(btn => {
+    const active = btn.dataset.runMode === mode;
+    btn.classList.toggle("is-active", active);
+    btn.setAttribute("aria-checked", String(active));
+  });
+  const scope = document.getElementById("scope");
+  if (mode === "report") {
+    scope.value = "report";
+  } else if (scope.value === "report") {
+    scope.value = "sequential10";
+  }
+  applyCreateRunUi();
+}
+
 function openDialog() {
-  const sessionContext = document.getElementById("run-session-context");
-  const ref = platformState?.selected_session?.ref;
-  sessionContext.textContent = ref ? `测试会话 ${platformSessionLabel(ref)}` : "";
-  sessionContext.hidden = !ref;
+  document.getElementById("start-error").textContent = "";
+  if (!agentBNameDirty) {
+    const inputB = document.getElementById("agent-b-name");
+    if (inputB) inputB.value = defaultAgentBName();
+  }
+  applyCreateRunUi();
   document.getElementById("dialog").classList.add("show");
 }
 function closeDialog() {
@@ -667,16 +1475,83 @@ async function resolveScope(scope) {
   throw new Error("请选择题目范围");
 }
 
+function paintDualReadiness() {
+  const box = document.getElementById("dual-session-status");
+  if (!box) return true;
+  if (currentRunMode !== "dual_agent") {
+    box.hidden = true;
+    box.innerHTML = "";
+    return true;
+  }
+  const primary = getSlotState("primary");
+  const secondary = getSlotState("secondary");
+  const enabled = Boolean(platformState?.enabled);
+  const readyA = !enabled || isSlotReady("primary");
+  const readyB = Boolean(secondary && (!enabled || isSlotReady("secondary")));
+  const bothReady = readyA && readyB;
+
+  const textA = !enabled
+    ? "本地普通 HTTP 接口"
+    : readyA
+      ? `${platformSessionLabel(primary.selected_session.ref)} · 已就绪`
+      : (!primary?.connected ? "未登录，请在首页左侧卡片登录平台 A" : primary.blocked ? "会话待确认，请先解除暂停" : "未建测试会话，请先点击左侧「新建测试会话」");
+  const tmplLabel = slotUi.secondary.selectedTemplateName || secondary?.saved_account?.selected_template_name || "";
+  const textB = !secondary
+    ? "当前后端未启用双平台对比槽位"
+    : readyB
+      ? `${platformSessionLabel(secondary.selected_session.ref)}${tmplLabel ? ` · 目标智能体：${tmplLabel}` : ""} · 已就绪`
+      : (!secondary.connected ? "未登录，请在首页右侧卡片登录平台 B" : secondary.blocked ? "会话待确认，请先解除暂停" : "未建测试会话，请先点击右侧「新建测试会话」");
+
+  box.hidden = false;
+  box.className = "dual-readiness" + (bothReady ? "" : " is-blocked");
+  box.innerHTML = `
+    <div class="dual-readiness-item"><strong>智能体 A：</strong><span>${escapeHtml(textA)}</span></div>
+    <div class="dual-readiness-item"><strong>智能体 B：</strong><span>${escapeHtml(textB)}</span></div>`;
+  return bothReady;
+}
+
 function applyCreateRunUi() {
   const scope = document.getElementById("scope");
+  const isDual = currentRunMode === "dual_agent";
+  const isReport = currentRunMode === "report" || scope.value === "report";
+  const reportOption = scope.querySelector('option[value="report"]');
+  if (reportOption) {
+    reportOption.hidden = isDual;
+    reportOption.disabled = isDual;
+  }
+  if (isDual && scope.value === "report") scope.value = "sequential10";
+
+  const scopeSelectWrap = document.getElementById("scope-select-wrap");
+  if (scopeSelectWrap) scopeSelectWrap.hidden = currentRunMode === "report";
   document.getElementById("anchor").disabled = true;
   document.getElementById("anchor").value = "";
-  document.getElementById("custom-ids").hidden = scope.value !== "custom";
-  document.getElementById("adhoc-questions").hidden = scope.value !== "adhoc";
-  document.getElementById("report-questions").hidden = scope.value !== "report";
-  if (scope.value === "report") loadReportOptions().catch(error => {
-    document.getElementById("start-error").textContent = error.message;
-  });
+  const anchorField = document.getElementById("anchor-field");
+  if (anchorField) anchorField.hidden = isDual;
+  document.getElementById("single-agent-fields").hidden = isDual;
+  document.getElementById("dual-agent-fields").hidden = !isDual;
+
+  document.getElementById("custom-ids").hidden = isReport || scope.value !== "custom";
+  document.getElementById("adhoc-questions").hidden = isReport || scope.value !== "adhoc";
+  document.getElementById("report-questions").hidden = !isReport;
+
+  const sessionContext = document.getElementById("run-session-context");
+  const primaryRef = getSlotState("primary")?.selected_session?.ref;
+  if (sessionContext) {
+    sessionContext.textContent = !isDual && primaryRef ? `测试会话 ${platformSessionLabel(primaryRef)}` : "";
+    sessionContext.hidden = isDual || !primaryRef;
+  }
+
+  const dualReady = paintDualReadiness();
+  const confirmBtn = document.getElementById("confirm");
+  if (confirmBtn) {
+    confirmBtn.disabled = isDual ? !dualReady : (Boolean(platformState?.enabled) && !isSlotReady("primary"));
+  }
+
+  if (isReport) {
+    loadReportOptions().catch(error => {
+      document.getElementById("start-error").textContent = error.message;
+    });
+  }
 }
 
 let reportOptionsRequest;
@@ -730,36 +1605,67 @@ async function startRun() {
   const button = document.getElementById("confirm");
   button.disabled = true;
   document.getElementById("start-error").textContent = "";
-  const sessionRef = platformState?.selected_session?.ref;
+  const primarySessionRef = getSlotState("primary")?.selected_session?.ref;
+  const secondarySessionRef = getSlotState("secondary")?.selected_session?.ref;
   try {
-  const scope = document.getElementById("scope").value;
-  const agentName = document.getElementById("agent-name").value || "water-loss-agent";
-  let body;
-  if (scope === "report") {
-    await loadReportOptions();
-    const reportCaseIds = [...document.querySelectorAll("#report-case-options input:checked")].map(input => input.value);
-    if (!reportCaseIds.length) throw new Error("请至少选择一道报告评测题");
-    body = {report_case_ids: reportCaseIds, agent_name: agentName};
-  } else if (scope === "adhoc") {
-    const questions = adhocQuestionList();
-    if (!questions.length) throw new Error("请至少输入一道题");
-    body = { numeric_only: true, adhoc_questions: questions, anchor_time: null, agent_name: agentName };
-  } else {
-    const case_ids = await resolveScope(scope);
-    body = {
-      numeric_only: scope !== "all",
-      case_ids,
-      anchor_time: document.getElementById("anchor").value || null,
-      agent_name: agentName,
-    };
-  }
-  if (sessionRef) body.session_ref = sessionRef;
-  const created = await api("/api/runs", { method: "POST", body: JSON.stringify(body) });
-  location.href = "/runs/" + created.run_id;
+    const scope = document.getElementById("scope").value;
+    let body;
+    if (currentRunMode === "dual_agent") {
+      if (platformState?.enabled && (!isSlotReady("primary") || !isSlotReady("secondary"))) {
+        throw new Error("请先在首页完成平台 A 与平台 B 的登录并各自新建测试会话");
+      }
+      const agentAName = (document.getElementById("agent-a-name").value || "").trim() || "漏损智能体（A）";
+      const agentBName = (document.getElementById("agent-b-name").value || "").trim() || defaultAgentBName();
+      body = {
+        run_mode: "dual_agent",
+        agent_name: agentAName,
+        secondary_agent_name: agentBName,
+      };
+      if (primarySessionRef) body.session_ref = primarySessionRef;
+      if (secondarySessionRef) body.secondary_session_ref = secondarySessionRef;
+      const tmplId = slotUi.secondary.selectedTemplateId || getSlotState("secondary")?.saved_account?.selected_template_id || "";
+      if (tmplId) body.secondary_template_id = tmplId;
+      if (scope === "adhoc") {
+        const questions = adhocQuestionList();
+        if (!questions.length) throw new Error("请至少输入一道题");
+        body.adhoc_questions = questions;
+      } else {
+        body.case_ids = await resolveScope(scope);
+        body.numeric_only = scope !== "all";
+      }
+    } else if (currentRunMode === "report" || scope === "report") {
+      const agentName = document.getElementById("agent-name").value || "water-loss-agent";
+      await loadReportOptions();
+      const reportCaseIds = [...document.querySelectorAll("#report-case-options input:checked")].map(input => input.value);
+      if (!reportCaseIds.length) throw new Error("请至少选择一道报告评测题");
+      body = {report_case_ids: reportCaseIds, agent_name: agentName};
+      if (primarySessionRef) body.session_ref = primarySessionRef;
+    } else if (scope === "adhoc") {
+      const agentName = document.getElementById("agent-name").value || "water-loss-agent";
+      const questions = adhocQuestionList();
+      if (!questions.length) throw new Error("请至少输入一道题");
+      body = { numeric_only: true, adhoc_questions: questions, anchor_time: null, agent_name: agentName };
+      if (primarySessionRef) body.session_ref = primarySessionRef;
+    } else {
+      const agentName = document.getElementById("agent-name").value || "water-loss-agent";
+      const case_ids = await resolveScope(scope);
+      body = {
+        numeric_only: scope !== "all",
+        case_ids,
+        anchor_time: document.getElementById("anchor").value || null,
+        agent_name: agentName,
+      };
+      if (primarySessionRef) body.session_ref = primarySessionRef;
+    }
+    const created = await api("/api/runs", { method: "POST", body: JSON.stringify(body) });
+    location.href = "/runs/" + encodeURIComponent(created.run_id);
   } catch (err) {
     document.getElementById("start-error").textContent = err.message;
     if (err.code?.startsWith("platform_auth_")) await refreshPlatformStatus().catch(() => {});
-  } finally { button.disabled = false; }
+  } finally {
+    button.disabled = false;
+    applyCreateRunUi();
+  }
 }
 
 function renderRunProgress(progress, status) {
@@ -774,7 +1680,15 @@ function renderRunProgress(progress, status) {
   }
   const done = Number(progress.done) || 0;
   const ratio = Math.max(0, Math.min(100, Math.round(done / total * 100)));
-  const phases = {preparing: "准备问数", sql: "SQL 核对", evaluating: "整理与评测"};
+  const phases = {
+    preparing: "准备问数",
+    sql: "SQL 核对",
+    evaluating: "整理与评测",
+    asking_a: "智能体 A 问数中",
+    asking_b: "智能体 B 问数中",
+    comparing: "双智能体对比评估",
+    dual_evaluating: "双智能体对比评估",
+  };
   const active = (progress.active_cases || []).map(item => {
     const label = item.phase === "asking"
       ? `${localTime(item.ask_started_at)} 开始问数（北京时间） · 已用 ${traceDuration(item.ask_elapsed_ms)}`
@@ -788,62 +1702,176 @@ function renderRunProgress(progress, status) {
     ${active.length ? `<ul class="progress-cases">${active.join("")}</ul>` : `<p class="progress-cases">${pending}</p>`}`;
 }
 
-function renderDiagnostics(metrics) {
+function renderDiagnostics(metrics, isDual = false) {
   const dimensions = metrics.dimension_metrics || {};
-  const order = ["period", "scope", "grain", "field_coverage", "row_coverage", "numeric_accuracy", "unit_caliber"];
+  const titleEl = document.getElementById("diagnostics-title");
+  if (titleEl) titleEl.textContent = isDual ? "六维对比分析" : "问题定位";
   const strip = document.getElementById("dimension-metrics");
   if (strip) {
-    strip.innerHTML = metrics.report ? metrics.report.checks.map(item =>
-      `<span class="dim-metric"><strong>${escapeHtml(item.label)}</strong><span>通过 ${item.passed} · 未满足 ${item.failed} · 待核验 ${item.unknown}</span></span>`
-    ).join("") || "等待报告评测结果" : order.map(key => {
-      const item = dimensions[key] || {};
-      const label = (item.label || dimensionLabels[key] || key).replace("一致率", "").replace("完整率", "");
-      return `<span class="dim-metric" title="${escapeHtml(item.label || key)} · 可评估 ${item.evaluable || 0} 题"><strong>${escapeHtml(label)}</strong><span>${item.rate === null || item.rate === undefined ? "—" : pct(item.rate)}</span></span>`;
-    }).join("");
+    if (isDual) {
+      strip.innerHTML = dualDimensionOrder.map(key => {
+        const item = dimensions[key] || {};
+        const label = item.label || dualDimensionLabels[key] || key;
+        const rateText = item.rate === null || item.rate === undefined ? "—" : pct(item.rate);
+        const title = `${label} · 一致 ${item.matched || 0} / 部分 ${item.partial || 0} / 不一致 ${item.mismatched || 0} / 可评估 ${item.evaluable || 0}`;
+        return `<span class="dim-metric dual-dim-metric" title="${escapeHtml(title)}">
+          <span class="dual-dim-top"><strong>${escapeHtml(label)}</strong><span>${escapeHtml(rateText)}</span></span>
+          <span class="dual-dim-sub">A优 ${item.a_win || 0} · B优 ${item.b_win || 0}</span>
+        </span>`;
+      }).join("");
+    } else if (metrics.report) {
+      strip.innerHTML = metrics.report.checks.map(item =>
+        `<span class="dim-metric"><strong>${escapeHtml(item.label)}</strong><span>通过 ${item.passed} · 未满足 ${item.failed} · 待核验 ${item.unknown}</span></span>`
+      ).join("") || "等待报告评测结果";
+    } else {
+      const order = ["period", "scope", "grain", "field_coverage", "row_coverage", "numeric_accuracy", "unit_caliber"];
+      strip.innerHTML = order.map(key => {
+        const item = dimensions[key] || {};
+        const label = (item.label || dimensionLabels[key] || key).replace("一致率", "").replace("完整率", "");
+        return `<span class="dim-metric" title="${escapeHtml(item.label || key)} · 可评估 ${item.evaluable || 0} 题"><strong>${escapeHtml(label)}</strong><span>${item.rate === null || item.rate === undefined ? "—" : pct(item.rate)}</span></span>`;
+      }).join("");
+    }
   }
   const box = document.getElementById("primary-issues");
   if (box) {
-    const distribution = Object.entries(metrics.primary_issue_distribution || {}).sort((a, b) => b[1] - a[1]).slice(0, 3);
-    box.textContent = distribution.length
-      ? "主要问题：" + distribution.map(([code, count]) => `${issueTypeLabels[code] || code} ${count}题`).join(" · ")
-      : "主要问题：暂无";
+    if (isDual) {
+      const dual = metrics.dual || {};
+      box.textContent = `胜负占比：A 胜率 ${pct(dual.a_win_rate)} · B 胜率 ${pct(dual.b_win_rate)} · 一致平局率 ${pct(dual.tie_rate)} · 双差率 ${pct(dual.both_poor_rate)}`;
+    } else {
+      const distribution = Object.entries(metrics.primary_issue_distribution || {}).sort((a, b) => b[1] - a[1]).slice(0, 3);
+      box.textContent = distribution.length
+        ? "主要问题：" + distribution.map(([code, count]) => `${issueTypeLabels[code] || code} ${count}题`).join(" · ")
+        : "主要问题：暂无";
+    }
   }
+}
+
+function syncRunStatusFilterOptions(isDual) {
+  const select = document.getElementById("status");
+  if (!select) return;
+  const targetMode = isDual ? "dual" : "standard";
+  if (select.dataset.mode === targetMode) return;
+  const previous = select.value;
+  const options = isDual
+    ? [
+      ["", "全部状态"],
+      ["A_WIN", "智能体 A 胜"],
+      ["B_WIN", "智能体 B 胜"],
+      ["TIE_CONSISTENT", "一致平局"],
+      ["BOTH_POOR", "双差"],
+      ["UNEVALUABLE", "无法评估"],
+    ]
+    : [
+      ["", "全部状态"],
+      ["QUALIFIED", "合格"],
+      ["PARTIAL", "部分作答"],
+      ["UNQUALIFIED", "不合格"],
+      ["UNEVALUABLE", "无法评估"],
+    ];
+  select.replaceChildren(...options.map(([value, label]) => new Option(label, value)));
+  if (options.some(([value]) => value === previous)) select.value = previous;
+  select.dataset.mode = targetMode;
 }
 
 async function renderRun() {
   const runId = runIdFromPath();
+  let runIsDual = false;
   const poll = async () => {
-    const run = await api("/api/runs/" + runId);
+    const run = await api("/api/runs/" + encodeURIComponent(runId));
     const s = run.summary || {};
     const e = run.evaluation_metrics || {};
+    const isDual = e.run_mode === "dual_agent" || run.run_mode === "dual_agent" || Boolean(e.dual);
+    runIsDual = isDual;
     const final = e.final || {};
     const quality = e.report || e.numeric || {};
     const assessability = e.assessability || {};
-    const progress = (run.status === "RUNNING" || run.status === "PENDING") ? await api(`/api/runs/${runId}/progress`) : {};
+    const progress = (run.status === "RUNNING" || run.status === "PENDING") ? await api(`/api/runs/${encodeURIComponent(runId)}/progress`) : {};
     const runStatus = {RUNNING: "运行中", PENDING: "等待中", COMPLETED: "已完成", FAILED: "运行失败", INTERRUPTED: "已中断"}[run.status] || run.status;
     const sessionName = run.platform_session?.name;
-    document.getElementById("run-title").textContent = e.report ? "智能体输出报告评测" : "评估指标";
+    const secondarySessionName = run.secondary_platform_session?.name;
+    const sessionMeta = [sessionName, secondarySessionName].filter(Boolean).join(" / ");
+    document.getElementById("run-title").textContent = isDual
+      ? "双智能体对比评测"
+      : (e.report ? "智能体输出报告评测" : "评估指标");
+
+    const subtitle = document.getElementById("run-subtitle");
+    if (subtitle) {
+      if (isDual) {
+        const dual = e.dual || {};
+        const nameA = dual.agent_a_name || run.agent_name || "智能体 A";
+        const nameB = dual.agent_b_name || run.secondary_agent_name || "智能体 B";
+        subtitle.hidden = false;
+        subtitle.innerHTML = `<span class="agent-pill agent-pill-a">A · ${escapeHtml(nameA)}</span><span>vs</span><span class="agent-pill agent-pill-b">B · ${escapeHtml(nameB)}</span>`;
+      } else {
+        subtitle.hidden = true;
+        subtitle.innerHTML = "";
+      }
+    }
+
     document.getElementById("run-meta").textContent =
-      `${run.run_id} · ${runStatus}${sessionName ? ` · ${sessionName}` : ""} · 基准时间 ${localTime(s.anchor_time || run.anchor_time)}${s.watermark_stable === false ? " · 数据水位发生变化" : ""}`;
+      `${run.run_id} · ${runStatus}${sessionMeta ? ` · ${sessionMeta}` : ""} · 基准时间 ${localTime(s.anchor_time || run.anchor_time)}${s.watermark_stable === false ? " · 数据水位发生变化" : ""}`;
     renderRunProgress(progress, run.status);
-    document.getElementById("metric-cards").innerHTML = [
-      [e.report ? "请求完成率" : "题目通过率", metricValue(final.pass_rate, "暂无题目"), `${final.generated_questions || 0} / ${e.total_questions || 0} 道题${e.report ? "已完整响应" : "智能体已生成结果"}`],
-      [e.report ? "报告合格率" : "准确率", metricValue(quality.accuracy), `${quality.qualified_questions || 0} / ${quality.evaluable_questions || 0} 道可评估题合格（部分作答不计）`],
-      ["可评估率", metricValue(assessability.rate), `${assessability.evaluable_questions || 0} / ${e.total_questions || 0} 道题可自动比对或已人工平反`],
-    ].map((row, i) => `<div class="card stat primary-metric metric-${i}"><div class="label">${row[0]}</div><div class="value">${row[1]}</div><div class="hint">${row[2]}</div></div>`).join("");
-    const statuses = final.statuses || {};
-    const statusLabels = [["QUALIFIED", "合格"], ["PARTIAL", "部分作答"], ["UNQUALIFIED", "不合格"], ["UNEVALUABLE", "无法评估"]];
-    document.getElementById("status-summary").innerHTML = statusLabels.map(([key, label]) => `<span class="status-count ${key}">${label} <strong>${statuses[key] || 0}</strong></span>`).join("");
-    renderDiagnostics(e);
-    await renderCaseTable(runId);
+
+    if (isDual) {
+      const dual = e.dual || {};
+      const wc = dual.winner_counts || final.statuses || {};
+      const cc = dual.consistency_counts || {};
+      const totalQ = e.total_questions || 0;
+      const evalQ = dual.evaluable_questions ?? assessability.evaluable_questions ?? 0;
+      const dualCards = [
+        [
+          "双边完成率",
+          metricValue(dual.both_completed_rate ?? final.pass_rate, "暂无题目"),
+          `${dual.both_completed ?? 0} / ${totalQ} 道题双边完成（A ${dual.a_completed ?? 0} · B ${dual.b_completed ?? 0}）`,
+        ],
+        [
+          "回答一致率",
+          metricValue(dual.consistency_rate),
+          `一致 ${cc.CONSISTENT ?? 0} · 部分一致 ${cc.PARTIAL ?? 0} · 分歧 ${cc.DIVERGENT ?? 0}（可评估 ${evalQ} 题）`,
+        ],
+        [
+          "胜负分布",
+          `A胜 ${wc.A_WIN ?? 0} · B胜 ${wc.B_WIN ?? 0} · 一致 ${wc.TIE_CONSISTENT ?? 0}`,
+          `可评估率 ${metricValue(assessability.rate, "—")} · 平均耗时 A ${compactDuration(dual.avg_latency_a_ms)} vs B ${compactDuration(dual.avg_latency_b_ms)}`,
+        ],
+      ];
+      document.getElementById("metric-cards").innerHTML = dualCards
+        .map((row, i) => `<div class="card stat primary-metric metric-${i}"><div class="label">${escapeHtml(row[0])}</div><div class="value">${escapeHtml(row[1])}</div><div class="hint">${escapeHtml(row[2])}</div></div>`)
+        .join("");
+
+      const statuses = final.statuses || wc;
+      const dualStatusLabels = [
+        ["A_WIN", "智能体 A 胜"],
+        ["B_WIN", "智能体 B 胜"],
+        ["TIE_CONSISTENT", "一致平局"],
+        ["BOTH_POOR", "双差"],
+        ["UNEVALUABLE", "无法评估"],
+      ];
+      document.getElementById("status-summary").innerHTML = dualStatusLabels
+        .map(([key, label]) => `<span class="status-count ${escapeHtml(key)}">${escapeHtml(label)} <strong>${statuses[key] || 0}</strong></span>`)
+        .join("");
+    } else {
+      document.getElementById("metric-cards").innerHTML = [
+        [e.report ? "请求完成率" : "题目通过率", metricValue(final.pass_rate, "暂无题目"), `${final.generated_questions || 0} / ${e.total_questions || 0} 道题${e.report ? "已完整响应" : "智能体已生成结果"}`],
+        [e.report ? "报告合格率" : "准确率", metricValue(quality.accuracy), `${quality.qualified_questions || 0} / ${quality.evaluable_questions || 0} 道可评估题合格（部分作答不计）`],
+        ["可评估率", metricValue(assessability.rate), `${assessability.evaluable_questions || 0} / ${e.total_questions || 0} 道题可自动比对或已人工平反`],
+      ].map((row, i) => `<div class="card stat primary-metric metric-${i}"><div class="label">${escapeHtml(row[0])}</div><div class="value">${escapeHtml(row[1])}</div><div class="hint">${escapeHtml(row[2])}</div></div>`).join("");
+      const statuses = final.statuses || {};
+      const statusLabels = [["QUALIFIED", "合格"], ["PARTIAL", "部分作答"], ["UNQUALIFIED", "不合格"], ["UNEVALUABLE", "无法评估"]];
+      document.getElementById("status-summary").innerHTML = statusLabels.map(([key, label]) => `<span class="status-count ${escapeHtml(key)}">${escapeHtml(label)} <strong>${statuses[key] || 0}</strong></span>`).join("");
+    }
+
+    syncRunStatusFilterOptions(isDual);
+    renderDiagnostics(e, isDual);
+    await renderCaseTable(runId, isDual);
     if (run.status === "RUNNING" || run.status === "PENDING") setTimeout(poll, 1200);
   };
-  document.getElementById("export-json").onclick = () => location.href = `/api/runs/${runId}/export?format=json`;
-  document.getElementById("export-xlsx").onclick = () => location.href = `/api/runs/${runId}/export?format=xlsx`;
-  document.getElementById("export-html").onclick = () => location.href = `/api/runs/${runId}/export?format=html`;
+  document.getElementById("export-json").onclick = () => location.href = `/api/runs/${encodeURIComponent(runId)}/export?format=json`;
+  document.getElementById("export-xlsx").onclick = () => location.href = `/api/runs/${encodeURIComponent(runId)}/export?format=xlsx`;
+  document.getElementById("export-html").onclick = () => location.href = `/api/runs/${encodeURIComponent(runId)}/export?format=html`;
   ["q", "status", "result-type"].forEach(id => {
-    document.getElementById(id).addEventListener("input", () => renderCaseTable(runId));
-    document.getElementById(id).addEventListener("change", () => renderCaseTable(runId));
+    document.getElementById(id).addEventListener("input", () => renderCaseTable(runId, runIsDual));
+    document.getElementById(id).addEventListener("change", () => renderCaseTable(runId, runIsDual));
   });
   await poll();
 }
@@ -1012,7 +2040,7 @@ function performanceTrace(performance) {
     ${events.length > 120 ? '<p class="note">展示前 120 条，完整采集结果见 trace.jsonl。</p>' : ""}</details>`;
 }
 
-async function renderCaseTable(runId) {
+async function renderCaseTable(runId, isDual = false) {
   const params = new URLSearchParams();
   const q = document.getElementById("q").value;
   const status = document.getElementById("status").value;
@@ -1020,24 +2048,45 @@ async function renderCaseTable(runId) {
   if (q) params.set("q", q);
   if (status) params.set("status", status);
   if (resultType) params.set("result_type", resultType);
-  const data = await api(`/api/runs/${runId}/cases?` + params.toString());
+  const data = await api(`/api/runs/${encodeURIComponent(runId)}/cases?` + params.toString());
   const box = document.getElementById("case-table");
   if (!data.cases.length) {
     box.innerHTML = `<div class="empty">${status === "RUNNING" ? "正在执行…" : "没有符合筛选的题目。"}</div>`;
     return;
   }
   const ranked = data.cases;
-  box.innerHTML = `<table><thead><tr><th>题号</th><th>结果</th><th>主要问题</th><th>问题</th><th>耗时</th><th>结论说明</th></tr></thead><tbody>${
-    ranked.map(c => {
-      const note = verdictNote(c);
-      const question = c.question || "";
-      const issue = issueTypeLabels[c.primary_issue_code] || c.reason_label || "—";
-      const agentMs = (c.agent_timings || {}).completed_ms ?? (c.agent_timings || {}).transport_total_ms ?? c.agent_latency_ms;
-      const timing = `智能体 ${compactDuration(agentMs)}` + (c.result_type === "report" ? "" : ` · SQL ${compactDuration(c.sql_latency_ms)}`);
-      return `<tr class="clickable" data-id="${c.case_id}"><td>${escapeHtml(c.case_id)}</td><td>${resultCell(c)}</td><td>${escapeHtml(issue)}</td><td title="${escapeHtml(question)}">${escapeHtml(question)}</td><td title="${escapeHtml(timing)}">${escapeHtml(timing)}</td><td title="${escapeHtml(note)}">${escapeHtml(note)}</td></tr>`;
-    }).join("")
-  }</tbody></table>`;
-  box.querySelectorAll("tr.clickable").forEach(tr => tr.addEventListener("click", () => location.href = `/runs/${runId}/cases/${tr.dataset.id}`));
+  if (isDual) {
+    box.innerHTML = `<table class="dual-case-table"><thead><tr><th>题号</th><th>对比结论</th><th>一致性</th><th>问题</th><th>双边耗时</th><th>结论说明</th></tr></thead><tbody>${
+      ranked.map(c => {
+        const note = dualVerdictNote(c);
+        const question = c.question || "";
+        const consistency = c.consistency || "UNEVALUABLE";
+        const aMs = (c.agent_timings || {}).completed_ms ?? (c.agent_timings || {}).transport_total_ms ?? c.agent_latency_ms ?? c.latency_a_ms;
+        const bMs = (c.agent_b_timings || {}).completed_ms ?? (c.agent_b_timings || {}).transport_total_ms ?? c.agent_b_latency_ms ?? c.latency_b_ms;
+        const timing = `A ${compactDuration(aMs)} · B ${compactDuration(bMs)}`;
+        return `<tr class="clickable" data-id="${escapeHtml(c.case_id)}">
+          <td>${escapeHtml(c.case_id)}</td>
+          <td>${resultCell(c)}</td>
+          <td><span class="consistency-tag ${escapeHtml(consistency)}">${escapeHtml(consistencyLabel(consistency))}</span></td>
+          <td title="${escapeHtml(question)}">${escapeHtml(question)}</td>
+          <td title="${escapeHtml(timing)}">${escapeHtml(timing)}</td>
+          <td title="${escapeHtml(note)}">${escapeHtml(note)}</td>
+        </tr>`;
+      }).join("")
+    }</tbody></table>`;
+  } else {
+    box.innerHTML = `<table><thead><tr><th>题号</th><th>结果</th><th>主要问题</th><th>问题</th><th>耗时</th><th>结论说明</th></tr></thead><tbody>${
+      ranked.map(c => {
+        const note = verdictNote(c);
+        const question = c.question || "";
+        const issue = issueTypeLabels[c.primary_issue_code] || c.reason_label || "—";
+        const agentMs = (c.agent_timings || {}).completed_ms ?? (c.agent_timings || {}).transport_total_ms ?? c.agent_latency_ms;
+        const timing = `智能体 ${compactDuration(agentMs)}` + (c.result_type === "report" ? "" : ` · SQL ${compactDuration(c.sql_latency_ms)}`);
+        return `<tr class="clickable" data-id="${escapeHtml(c.case_id)}"><td>${escapeHtml(c.case_id)}</td><td>${resultCell(c)}</td><td>${escapeHtml(issue)}</td><td title="${escapeHtml(question)}">${escapeHtml(question)}</td><td title="${escapeHtml(timing)}">${escapeHtml(timing)}</td><td title="${escapeHtml(note)}">${escapeHtml(note)}</td></tr>`;
+      }).join("")
+    }</tbody></table>`;
+  }
+  box.querySelectorAll("tr.clickable").forEach(tr => tr.addEventListener("click", () => location.href = `/runs/${encodeURIComponent(runId)}/cases/${encodeURIComponent(tr.dataset.id)}`));
 }
 
 /* ===== 平反说明（append-only CSV，不建库表） ===== */
@@ -1050,16 +2099,18 @@ const annotationReasons = [
   ["OTHER", "其他"]
 ];
 
-function annotationMismatchDims(judgment) {
+function annotationMismatchDims(judgment, isDual = false) {
   const dims = (judgment || {}).dimensions || {};
-  return Object.keys(dimensionLabels).filter(key => (dims[key] || {}).status === "MISMATCH");
+  const labels = isDual ? dualDimensionLabels : dimensionLabels;
+  return Object.keys(labels).filter(key => (dims[key] || {}).status === "MISMATCH");
 }
 
-function annotationChips(selected) {
-  return Object.entries(dimensionLabels).map(([key, label]) => {
+function annotationChips(selected, isDual = false) {
+  const labels = isDual ? dualDimensionLabels : dimensionLabels;
+  return Object.entries(labels).map(([key, label]) => {
     const on = selected.includes(key);
-    return `<label class="annotation-chip${on ? " is-on" : ""}" data-dimension="${key}">
-      <input type="checkbox" value="${key}"${on ? " checked" : ""}>${label}
+    return `<label class="annotation-chip${on ? " is-on" : ""}" data-dimension="${escapeHtml(key)}">
+      <input type="checkbox" value="${escapeHtml(key)}"${on ? " checked" : ""}>${escapeHtml(label)}
     </label>`;
   }).join("");
 }
@@ -1071,7 +2122,7 @@ function annotationHistory(rows) {
       <time>${escapeHtml(localTime(row.created_at))}</time>
       <span>${escapeHtml(verdictLabel(row.auto_verdict))} <span class="annotation-arrow">→</span> <strong>${escapeHtml(verdictLabel(row.manual_verdict))}</strong></span>
       <span class="annotation-reason">${escapeHtml(row.reason_label || row.reason_code || "")}</span>
-      ${(row.dimensions || []).length ? `<span class="annotation-dims">${row.dimensions.map(key => escapeHtml(dimensionLabels[key] || key)).join("、")}</span>` : ""}
+      ${(row.dimensions || []).length ? `<span class="annotation-dims">${row.dimensions.map(key => escapeHtml(dimensionLabels[key] || dualDimensionLabels[key] || key)).join("、")}</span>` : ""}
       ${row.note ? `<span class="annotation-note">${escapeHtml(row.note)}</span>` : ""}
       ${row.annotator ? `<span class="annotation-by">${escapeHtml(row.annotator)}</span>` : ""}
     </div>`).join("")}`;
@@ -1079,14 +2130,14 @@ function annotationHistory(rows) {
 
 async function loadCaseAnnotations(runId, caseId) {
   try {
-    const data = await api(`/api/runs/${runId}/cases/${caseId}/annotations`);
+    const data = await api(`/api/runs/${encodeURIComponent(runId)}/cases/${encodeURIComponent(caseId)}/annotations`);
     return data.annotations || [];
   } catch (error) {
     return [];
   }
 }
 
-function renderAnnotationPanel(runId, caseId, judgment, rows) {
+function renderAnnotationPanel(runId, caseId, judgment, rows, isDual = false) {
   const panel = document.getElementById("annotation-panel");
   if (!panel) return;
   const auto = judgment.auto_verdict || "";
@@ -1115,7 +2166,7 @@ function renderAnnotationPanel(runId, caseId, judgment, rows) {
           <select id="annotation-reason">${annotationReasons.map(([value, label]) => `<option value="${value}"${latest && latest.reason_code === value ? " selected" : ""}>${label}</option>`).join("")}</select>
         </label>
         <label class="annotation-field"><span>涉及维度（可多选）</span>
-          <div class="annotation-chips" id="annotation-chips">${annotationChips(latest ? (latest.dimensions || []) : annotationMismatchDims(judgment))}</div>
+          <div class="annotation-chips" id="annotation-chips">${annotationChips(latest ? (latest.dimensions || []) : annotationMismatchDims(judgment, isDual), isDual)}</div>
         </label>
         <label class="annotation-field annotation-field-wide"><span>一句话理由</span>
           <input id="annotation-note" maxlength="200" autocomplete="off" placeholder="例如：缺的 23 个值不在题目点名范围内" value="${escapeHtml(latest ? latest.note : "")}">
@@ -1160,7 +2211,7 @@ function renderAnnotationPanel(runId, caseId, judgment, rows) {
     status.classList.remove("error");
     status.textContent = "保存中";
     try {
-      await api(`/api/runs/${runId}/cases/${caseId}/verdict`, {
+      await api(`/api/runs/${encodeURIComponent(runId)}/cases/${encodeURIComponent(caseId)}/verdict`, {
         method: "POST",
         body: JSON.stringify({
           verdict: manual,
@@ -1171,7 +2222,7 @@ function renderAnnotationPanel(runId, caseId, judgment, rows) {
         })
       });
       const refreshed = await loadCaseAnnotations(runId, caseId);
-      renderAnnotationPanel(runId, caseId, judgment, refreshed);
+      renderAnnotationPanel(runId, caseId, judgment, refreshed, isDual);
     } catch (error) {
       status.classList.add("error");
       status.textContent = error.message;
@@ -1190,134 +2241,238 @@ function reportCheckTable(evaluation, labels) {
     : "<p>尚无报告评测记录。</p>";
 }
 
+function renderAgentRequestResponseBlock(title, raw, fallbackStatus) {
+  const req = (raw || {}).request || {};
+  const resp = (raw || {}).response || {};
+  const http = (raw || {}).http || {};
+  const heading = title ? `<h3>${escapeHtml(title)}</h3>` : "";
+  return `${heading}${infoRows([
+    ["请求", `${http.method || "POST"} ${http.url || "未记录"}`],
+    ["HTTP 状态", http.status || "未记录"],
+    ["回答状态", resp.completion_status || fallbackStatus || "未记录"],
+  ])}
+    <div class="request-response">
+      <section><h3>原始请求</h3><pre class="payload-code">${escapeHtml(JSON.stringify(req, null, 2) || "无请求报文")}</pre></section>
+      <section><h3>原始返回</h3><pre class="payload-code">${escapeHtml(JSON.stringify(resp, null, 2) || "无返回报文")}</pre></section>
+    </div>`;
+}
+
+function dualPaneHeaderHtml(title, completed, statusText, latencyMs) {
+  const statusLabel = completed === true
+    ? "已完成"
+    : statusText === "completed"
+      ? "已完成"
+      : (statusText || (completed === false ? "未完成" : "未知"));
+  const statusCls = (completed === true || statusText === "completed") ? "is-ok" : "is-fail";
+  const dur = compactDuration(latencyMs);
+  return `<strong>${escapeHtml(title)}</strong><span class="pane-badges"><span class="pane-badge ${statusCls}">${escapeHtml(statusLabel)}</span><span class="pane-badge">耗时 ${escapeHtml(dur)}</span></span>`;
+}
+
 async function renderCase() {
   const runId = runIdFromPath();
   const caseId = caseIdFromPath();
-  document.getElementById("back").href = "/runs/" + runId;
-  const detail = await api(`/api/runs/${runId}/cases/${caseId}`);
+  document.getElementById("back").href = "/runs/" + encodeURIComponent(runId);
+  const detail = await api(`/api/runs/${encodeURIComponent(runId)}/cases/${encodeURIComponent(caseId)}`);
   const result = detail.result || {};
   const timing = result.agent_timings || {};
   const alignment = result.alignment || {};
   const logs = detail.logs || {};
   const failures = [result.not_scored_reason, ...(result.error_types || [])].filter(Boolean);
   const failureNote = [...new Set(failures)].join("、");
-  document.getElementById("case-kicker").textContent = `${caseId} · ${result.scene_big || ""} · ${result.result_type || ""}${failureNote ? ` · ${failureNote}` : ""}`;
-  document.getElementById("case-title").textContent = caseId;
   const judgment = detail.judgment || {};
-  const isReport = Boolean(detail.contract?.report_spec);
+  const isDual = detail.run_mode === "dual_agent" || Boolean(detail.dual_evaluation || detail.agent_b_answer);
+  const isReport = !isDual && Boolean(detail.contract?.report_spec);
+  document.getElementById("case-kicker").textContent = isDual
+    ? [caseId, "双智能体对比", result.scene_big, result.result_type, failureNote].filter(Boolean).join(" · ")
+    : `${caseId} · ${result.scene_big || ""} · ${result.result_type || ""}${failureNote ? ` · ${failureNote}` : ""}`;
+  document.getElementById("case-title").textContent = caseId;
   let caseAnnotations = await loadCaseAnnotations(runId, caseId);
   document.getElementById("case-question").textContent = result.question || (detail.contract || {}).question || "";
+
+  if (isDual) {
+    const dualButtons = [
+      ["A_WIN", "智能体 A 胜", "verdict-a-win"],
+      ["B_WIN", "智能体 B 胜", "verdict-b-win"],
+      ["TIE_CONSISTENT", "一致平局", "verdict-tie-consistent"],
+      ["BOTH_POOR", "双差", "verdict-both-poor"],
+      ["UNEVALUABLE", "无法评估", "verdict-unevaluable"],
+    ];
+    document.getElementById("case-stamp").innerHTML = dualButtons.map(([code, label, id]) =>
+      `<button type="button" class="verdict-btn" data-verdict="${escapeHtml(code)}" id="${escapeHtml(id)}"><span class="verdict-stamp">平反</span><span class="verdict-btn-label">${escapeHtml(label)}</span></button>`
+    ).join("");
+  }
+
   const agent = (detail.agent_answer || {}).text || "";
-  const rechecks = detail.sql_rechecks || [];
-  const usableRechecks = rechecks.filter(item => !item.error && ((item.columns || []).length || (item.rows || []).length));
-  const supplemental = usableRechecks.length > 0;
-  const sql = usableRechecks[usableRechecks.length - 1] || detail.sql_snapshot || rechecks[rechecks.length - 1] || {};
-  document.getElementById("agent-result").innerHTML = agent ? mdTables(agent) : "<em>无回答</em>";
+  const evidence = document.getElementById("evidence");
+  const agentPaneEl = document.getElementById("agent-result").closest(".pane");
   const evidencePane = document.getElementById("sql-result");
+  const evidencePaneEl = evidencePane.closest(".pane");
   const diffPane = document.getElementById("tab-diff");
-  if (isReport) {
-    const evaluation = detail.report_evaluation || {};
-    const evidence = document.getElementById("evidence");
-    evidence.dataset.evaluation = "report";
-    if (!agent && evaluation.artifacts?.length) {
-      evidence.dataset.fileOnly = "";
-      document.getElementById("agent-result").closest(".pane").hidden = true;
-    }
-    evidencePane.closest(".pane").querySelector("header strong").textContent = "报告证据";
-    const files = (evaluation.artifacts || []).map(file =>
-      `<li>${escapeHtml(file.name)} · ${file.content_observed ? "已采集正文" : "待人工打开文件核验"}</li>`).join("");
-    const fileBody = detail.agent_answer?.raw?.response?.report_artifacts?.find(item => item.name === evaluation.body_file)?.content;
-    evidencePane.innerHTML = `<p>期望期间 ${escapeHtml(evaluation.expected_period || "待核验")}</p>
-      ${evaluation.expected_scope ? `<p>期望组织 ${escapeHtml(evaluation.expected_scope)}</p>` : ""}
-      ${files ? `<ul>${files}</ul>` : "<p>本轮未观察到结构化文件记录。</p>"}
-      ${fileBody ? `<details><summary>查看已采集的文件正文</summary><pre class="payload-code">${escapeHtml(fileBody)}</pre></details>` : ""}
-      ${detail.report_workbench_url ? `<p><a href="${escapeHtml(detail.report_workbench_url)}" target="_blank" rel="noopener">在工作台核验产物</a></p>` : ""}
-      ${evaluation.clarification ? `<h3>追问与补充</h3><p>${escapeHtml(evaluation.clarification.asked)}</p><p>${escapeHtml(evaluation.clarification.reply)}</p>` : ""}`;
+
+  if (isDual) {
+    const agentAName = detail.agent_a_name || result.agent_name || "智能体 A";
+    const agentBName = detail.agent_b_name || result.secondary_agent_name || "智能体 B";
+    const agentB = (detail.agent_b_answer || {}).text || "";
+    const rawA = (detail.agent_answer || {}).raw || {};
+    const rawB = (detail.agent_b_answer || {}).raw || {};
+    const respA = rawA.response || {};
+    const respB = rawB.response || {};
+    const timingB = detail.agent_b_timings || result.agent_b_timings || (detail.result_b || {}).agent_timings || {};
+    const latencyA = timing.completed_ms ?? timing.transport_total_ms ?? result.agent_latency_ms;
+    const latencyB = timingB.completed_ms ?? timingB.transport_total_ms ?? result.agent_b_latency_ms ?? (detail.result_b || {}).agent_latency_ms;
+    const statusA = respA.completion_status || result.completion_status;
+    const statusB = respB.completion_status || result.agent_b_completion_status || (detail.result_b || {}).completion_status;
+
+    evidence.dataset.evaluation = "dual";
+    agentPaneEl.classList.add("pane-a");
+    evidencePaneEl.classList.add("pane-b");
+    agentPaneEl.querySelector("header").innerHTML = dualPaneHeaderHtml(`${agentAName}（智能体 A）`, judgment.agent_a_completed, statusA, latencyA);
+    evidencePaneEl.querySelector("header").innerHTML = dualPaneHeaderHtml(`${agentBName}（智能体 B）`, judgment.agent_b_completed, statusB, latencyB);
+    document.getElementById("agent-result").innerHTML = agent ? mdTables(agent) : "<em>无回答</em>";
+    evidencePane.innerHTML = agentB ? mdTables(agentB) : "<em>无回答</em>";
+
     document.querySelector('[data-tab="sql"]').hidden = true;
-    document.querySelector('[data-tab="diff"]').textContent = "报告核验";
-    diffPane.innerHTML = `<p>${escapeHtml(judgment.summary || "")}</p>` + reportCheckTable(evaluation, detail.report_check_labels || {});
-  } else {
-    evidencePane.innerHTML = sqlTable(sql, true);
-    diffPane.innerHTML = renderLlmDiff(detail.llm_evaluation, judgment);
-    bindLlmDiff(diffPane);
-  }
-  const queryParams = Object.fromEntries(Object.entries(sql.params || alignment.sql_params || alignment.requested_params || {}).filter(([key]) => !key.startsWith("__text_")));
-  const sqlNotice = supplemental ? `事后补查参考结果 · ${localTime(sql.finished_at)}（北京时间） · 不修改原评分` : alignment.query_purpose === "requested_context_reference" ? "按原请求期间查询，尚未与回答期间对齐，不参与评分" : "";
-  const raw = (detail.agent_answer || {}).raw || {};
-  const req = raw.request || {};
-  const resp = raw.response || {};
-  const http = raw.http || {};
-  document.getElementById("tab-agent").innerHTML = `${infoRows([["请求", `${http.method || "POST"} ${http.url || "未记录"}`], ["HTTP 状态", http.status || "未记录"], ["回答状态", resp.completion_status || result.completion_status]])}
-    <div class="request-response">
-      <section><h3>原始请求</h3><pre class="payload-code">${escapeHtml(JSON.stringify(req, null, 2) || "无请求报文")}</pre></section>
-      <section><h3>原始返回</h3><pre class="payload-code">${escapeHtml(JSON.stringify(resp, null, 2) || "无返回报文")}</pre></section>
-    </div>`;
-  if (!isReport) {
-    document.getElementById("tab-sql").innerHTML = `<h3>查询摘要</h3>
-      <div class="query-summary">${[["来源", supplemental ? "事后补查" : "原批次查询"], ["状态", sql.error ? "查询失败" : sql.columns ? "查询完成" : "未执行"], ["耗时", sql.columns ? duration(sql.latency_ms) : "未记录"], ["结果", `${(sql.rows || []).length} 行${sql.truncated ? "（已截断）" : ""}`]].map(([key, value]) => `<span>${escapeHtml(key)}：${escapeHtml(value)}</span>`).join("")}</div>
-      ${sqlNotice ? `<p>${escapeHtml(sqlNotice)}</p>` : ""}${renderSqlPanel(sql, detail.contract || {})}`;
-    const parameterInputs = Object.entries(queryParams).map(([key, value]) => `<label><span>${escapeHtml(key)}</span><input class="sql-param-input" data-param-key="${escapeHtml(key)}" data-param-type="${typeof value}" value="${escapeHtml(value)}" autocomplete="off"></label>`).join("");
-    const recheckSql = sql.executed_sql || sql.sql_template || (detail.contract || {}).sql_template || "";
-    document.getElementById("tab-sql").insertAdjacentHTML("beforeend", `
-      <section class="sql-recheck-section"><h3>只读补查</h3><p class="kicker">可修改绑定参数；SQL 模板保持只读。补查结果不覆盖原快照和评分。</p>
-      <div class="sql-param-editor">${parameterInputs || "<span class='kicker'>当前 SQL 无绑定参数</span>"}</div>
-      <textarea id="sql-recheck-query" class="sql-query-textbox" rows="9" readonly aria-label="完整 SQL 查询" spellcheck="false">${escapeHtml(recheckSql || "暂无可查询 SQL")}</textarea>
-      <button id="sql-recheck-submit" class="btn" ${recheckSql ? "" : "disabled"}>查询 SQL</button><p id="sql-recheck-status" role="status"></p>
-      </section><h3>补查记录 · ${rechecks.length}</h3>
-      ${rechecks.slice().reverse().map(s => `<details class="recheck-record"><summary>${escapeHtml(localTime(s.finished_at))}（北京时间） · ${s.error ? "失败" : `${s.row_count} 行`} · ${duration(s.latency_ms)}</summary><p>${escapeHtml(s.note)}</p>${infoRows(Object.entries(s.params || {}))}${sqlTable(s)}</details>`).join("")}`);
-    document.getElementById("sql-recheck-submit").onclick = async () => {
-      const button = document.getElementById("sql-recheck-submit");
-      const status = document.getElementById("sql-recheck-status");
-      button.disabled = true;
-      try {
-        const params = {};
-        document.querySelectorAll("#tab-sql .sql-param-input").forEach(input => {
-          const rawValue = input.value.trim();
-          if (input.dataset.paramType === "number") {
-            const value = Number(rawValue);
-            if (!rawValue || !Number.isFinite(value)) throw new Error(`参数 ${input.dataset.paramKey} 必须是有效数值`);
-            params[input.dataset.paramKey] = value;
-          } else {
-            params[input.dataset.paramKey] = rawValue;
-          }
-        });
-        status.textContent = "数据库查询中";
-        const snapshot = await api(`/api/runs/${runId}/cases/${caseId}/sql-recheck`, {method: "POST", body: JSON.stringify({params})});
-        status.textContent = snapshot.error ? `查询失败：${snapshot.error}` : `已补查 ${snapshot.row_count} 行，耗时 ${snapshot.latency_ms} ms`;
-        if (snapshot.executed_sql) document.getElementById("sql-recheck-query").value = snapshot.executed_sql;
-        status.insertAdjacentHTML("afterend", `<div><pre>${escapeHtml(JSON.stringify(snapshot.params))}</pre>${sqlTable(snapshot)}</div>`);
-      } catch (error) { status.textContent = error.message; }
-      finally { button.disabled = false; }
+    diffPane.innerHTML = renderDualDiff(detail.dual_evaluation, judgment, agentAName, agentBName);
+    bindDualDiff(diffPane);
+
+    document.getElementById("tab-agent").innerHTML = `
+      <section class="dual-agent-block">${renderAgentRequestResponseBlock(`一、${agentAName}（智能体 A）请求与返回`, rawA, statusA)}</section>
+      <section class="dual-agent-block">${renderAgentRequestResponseBlock(`二、${agentBName}（智能体 B）请求与返回`, rawB, statusB)}</section>`;
+
+    const processA = detail.process || null;
+    const processB = detail.process_b || null;
+    const resultB = detail.result_b || {
+      turn_index: result.turn_index,
+      completion_status: statusB || (judgment.agent_b_completed ? "completed" : "unknown"),
+      agent_latency_ms: latencyB,
+      retries: result.agent_b_retries || 0,
+      not_scored_reason: result.agent_b_not_scored_reason,
+      primary_failure: result.agent_b_primary_failure,
+      error_types: result.agent_b_error_types || [],
     };
+    const logsB = detail.logs_b || {
+      agent_error: logs.agent_b_error || respB.error,
+      exceptions: logs.agent_b_exceptions || [],
+    };
+    document.getElementById("tab-logs").innerHTML = `
+      <section class="proc-part">
+        <h3 class="proc-part-title">一、${escapeHtml(agentAName)}（智能体 A）执行记录</h3>
+        <div class="proc-block"><h4>1. 运行概览</h4>${agentOverview(result, timing, processA)}</div>
+        <div class="proc-block"><h4>2. 执行时间轴</h4>${processA ? processTimeline(processA) : legacyEvents(respA)}${performanceTrace(processA?.performance)}</div>
+        <div class="proc-block"><h4>3. 执行结果</h4>${executionResult(result, respA, logs)}</div>
+        <div class="proc-block"><h4>4. 过程评测</h4>${processReviewPanel(processA?.review, Boolean(processA), processA?.narrative)}</div>
+      </section>
+      <section class="proc-part">
+        <h3 class="proc-part-title">二、${escapeHtml(agentBName)}（智能体 B）执行记录</h3>
+        <div class="proc-block"><h4>1. 运行概览</h4>${agentOverview(resultB, timingB, processB)}</div>
+        <div class="proc-block"><h4>2. 执行时间轴</h4>${processB ? processTimeline(processB) : legacyEvents(respB)}${performanceTrace(processB?.performance)}</div>
+        <div class="proc-block"><h4>3. 执行结果</h4>${executionResult(resultB, respB, logsB)}</div>
+        <div class="proc-block"><h4>4. 过程评测</h4>${processReviewPanel(processB?.review, Boolean(processB), processB?.narrative)}</div>
+      </section>`;
+  } else {
+    const rechecks = detail.sql_rechecks || [];
+    const usableRechecks = rechecks.filter(item => !item.error && ((item.columns || []).length || (item.rows || []).length));
+    const supplemental = usableRechecks.length > 0;
+    const sql = usableRechecks[usableRechecks.length - 1] || detail.sql_snapshot || rechecks[rechecks.length - 1] || {};
+    document.getElementById("agent-result").innerHTML = agent ? mdTables(agent) : "<em>无回答</em>";
+    if (isReport) {
+      const evaluation = detail.report_evaluation || {};
+      evidence.dataset.evaluation = "report";
+      if (!agent && evaluation.artifacts?.length) {
+        evidence.dataset.fileOnly = "";
+        agentPaneEl.hidden = true;
+      }
+      evidencePaneEl.querySelector("header strong").textContent = "报告证据";
+      const files = (evaluation.artifacts || []).map(file =>
+        `<li>${escapeHtml(file.name)} · ${file.content_observed ? "已采集正文" : "待人工打开文件核验"}</li>`).join("");
+      const fileBody = detail.agent_answer?.raw?.response?.report_artifacts?.find(item => item.name === evaluation.body_file)?.content;
+      evidencePane.innerHTML = `<p>期望期间 ${escapeHtml(evaluation.expected_period || "待核验")}</p>
+        ${evaluation.expected_scope ? `<p>期望组织 ${escapeHtml(evaluation.expected_scope)}</p>` : ""}
+        ${files ? `<ul>${files}</ul>` : "<p>本轮未观察到结构化文件记录。</p>"}
+        ${fileBody ? `<details><summary>查看已采集的文件正文</summary><pre class="payload-code">${escapeHtml(fileBody)}</pre></details>` : ""}
+        ${detail.report_workbench_url ? `<p><a href="${escapeHtml(detail.report_workbench_url)}" target="_blank" rel="noopener">在工作台核验产物</a></p>` : ""}
+        ${evaluation.clarification ? `<h3>追问与补充</h3><p>${escapeHtml(evaluation.clarification.asked)}</p><p>${escapeHtml(evaluation.clarification.reply)}</p>` : ""}`;
+      document.querySelector('[data-tab="sql"]').hidden = true;
+      document.querySelector('[data-tab="diff"]').textContent = "报告核验";
+      diffPane.innerHTML = `<p>${escapeHtml(judgment.summary || "")}</p>` + reportCheckTable(evaluation, detail.report_check_labels || {});
+    } else {
+      evidencePane.innerHTML = sqlTable(sql, true);
+      diffPane.innerHTML = renderLlmDiff(detail.llm_evaluation, judgment);
+      bindLlmDiff(diffPane);
+    }
+    const queryParams = Object.fromEntries(Object.entries(sql.params || alignment.sql_params || alignment.requested_params || {}).filter(([key]) => !key.startsWith("__text_")));
+    const sqlNotice = supplemental ? `事后补查参考结果 · ${localTime(sql.finished_at)}（北京时间） · 不修改原评分` : alignment.query_purpose === "requested_context_reference" ? "按原请求期间查询，尚未与回答期间对齐，不参与评分" : "";
+    const raw = (detail.agent_answer || {}).raw || {};
+    const resp = raw.response || {};
+    document.getElementById("tab-agent").innerHTML = renderAgentRequestResponseBlock("", raw, result.completion_status);
+    if (!isReport) {
+      document.getElementById("tab-sql").innerHTML = `<h3>查询摘要</h3>
+        <div class="query-summary">${[["来源", supplemental ? "事后补查" : "原批次查询"], ["状态", sql.error ? "查询失败" : sql.columns ? "查询完成" : "未执行"], ["耗时", sql.columns ? duration(sql.latency_ms) : "未记录"], ["结果", `${(sql.rows || []).length} 行${sql.truncated ? "（已截断）" : ""}`]].map(([key, value]) => `<span>${escapeHtml(key)}：${escapeHtml(value)}</span>`).join("")}</div>
+        ${sqlNotice ? `<p>${escapeHtml(sqlNotice)}</p>` : ""}${renderSqlPanel(sql, detail.contract || {})}`;
+      const parameterInputs = Object.entries(queryParams).map(([key, value]) => `<label><span>${escapeHtml(key)}</span><input class="sql-param-input" data-param-key="${escapeHtml(key)}" data-param-type="${typeof value}" value="${escapeHtml(value)}" autocomplete="off"></label>`).join("");
+      const recheckSql = sql.executed_sql || sql.sql_template || (detail.contract || {}).sql_template || "";
+      document.getElementById("tab-sql").insertAdjacentHTML("beforeend", `
+        <section class="sql-recheck-section"><h3>只读补查</h3><p class="kicker">可修改绑定参数；SQL 模板保持只读。补查结果不覆盖原快照和评分。</p>
+        <div class="sql-param-editor">${parameterInputs || "<span class='kicker'>当前 SQL 无绑定参数</span>"}</div>
+        <textarea id="sql-recheck-query" class="sql-query-textbox" rows="9" readonly aria-label="完整 SQL 查询" spellcheck="false">${escapeHtml(recheckSql || "暂无可查询 SQL")}</textarea>
+        <button id="sql-recheck-submit" class="btn" ${recheckSql ? "" : "disabled"}>查询 SQL</button><p id="sql-recheck-status" role="status"></p>
+        </section><h3>补查记录 · ${rechecks.length}</h3>
+        ${rechecks.slice().reverse().map(s => `<details class="recheck-record"><summary>${escapeHtml(localTime(s.finished_at))}（北京时间） · ${s.error ? "失败" : `${s.row_count} 行`} · ${duration(s.latency_ms)}</summary><p>${escapeHtml(s.note)}</p>${infoRows(Object.entries(s.params || {}))}${sqlTable(s)}</details>`).join("")}`);
+      document.getElementById("sql-recheck-submit").onclick = async () => {
+        const button = document.getElementById("sql-recheck-submit");
+        const status = document.getElementById("sql-recheck-status");
+        button.disabled = true;
+        try {
+          const params = {};
+          document.querySelectorAll("#tab-sql .sql-param-input").forEach(input => {
+            const rawValue = input.value.trim();
+            if (input.dataset.paramType === "number") {
+              const value = Number(rawValue);
+              if (!rawValue || !Number.isFinite(value)) throw new Error(`参数 ${input.dataset.paramKey} 必须是有效数值`);
+              params[input.dataset.paramKey] = value;
+            } else {
+              params[input.dataset.paramKey] = rawValue;
+            }
+          });
+          status.textContent = "数据库查询中";
+          const snapshot = await api(`/api/runs/${encodeURIComponent(runId)}/cases/${encodeURIComponent(caseId)}/sql-recheck`, {method: "POST", body: JSON.stringify({params})});
+          status.textContent = snapshot.error ? `查询失败：${snapshot.error}` : `已补查 ${snapshot.row_count} 行，耗时 ${snapshot.latency_ms} ms`;
+          if (snapshot.executed_sql) document.getElementById("sql-recheck-query").value = snapshot.executed_sql;
+          status.insertAdjacentHTML("afterend", `<div><pre>${escapeHtml(JSON.stringify(snapshot.params))}</pre>${sqlTable(snapshot)}</div>`);
+        } catch (error) { status.textContent = error.message; }
+        finally { button.disabled = false; }
+      };
+    }
+    const process = detail.process || null;
+    const review = process ? process.review : null;
+    document.getElementById("tab-logs").innerHTML = `
+      <section class="proc-part">
+        <h3 class="proc-part-title">一、智能体执行</h3>
+        <div class="proc-block"><h4>1. 智能体运行概览</h4>${agentOverview(result, timing, process)}</div>
+        <div class="proc-block"><h4>2. 执行时间轴</h4>${process ? processTimeline(process) : legacyEvents(resp)}${performanceTrace(process?.performance)}</div>
+        <div class="proc-block"><h4>3. 执行结果</h4>${executionResult(result, resp, logs)}</div>
+        <div class="proc-block"><h4>4. 过程评测</h4>${processReviewPanel(review, Boolean(process), process && process.narrative)}</div>
+      </section>
+      ${isReport ? "" : `<section class="proc-part">
+        <h3 class="proc-part-title">二、SQL 查询与核验</h3>
+        <div class="log-columns">
+          <section><h3>SQL 查询</h3>${infoRows([["查询状态", sql.error ? "失败" : sql.columns ? "完成" : "未执行"], ["查询耗时", sql.columns ? duration(sql.latency_ms) : "未记录"], ["结果行数", (sql.rows || []).length], ["补查次数", rechecks.length], ["查询错误", errorText(sql.error)]])}
+          ${(alignment.sql_attempts || []).length ? `<details><summary>时间回退记录</summary><pre>${escapeHtml(JSON.stringify(alignment.sql_attempts, null, 2))}</pre></details>` : ""}
+          </section>
+          <section><h3>程序复核</h3>${reconciliationRows(alignment.reconciliation)}</section>
+        </div>
+      </section>`}`;
   }
-  const process = detail.process || null;
-  const review = process ? process.review : null;
-  document.getElementById("tab-logs").innerHTML = `
-    <section class="proc-part">
-      <h3 class="proc-part-title">一、智能体执行</h3>
-      <div class="proc-block"><h4>1. 智能体运行概览</h4>${agentOverview(result, timing, process)}</div>
-      <div class="proc-block"><h4>2. 执行时间轴</h4>${process ? processTimeline(process) : legacyEvents(resp)}${performanceTrace(process?.performance)}</div>
-      <div class="proc-block"><h4>3. 执行结果</h4>${executionResult(result, resp, logs)}</div>
-      <div class="proc-block"><h4>4. 过程评测</h4>${processReviewPanel(review, Boolean(process), process && process.narrative)}</div>
-    </section>
-    ${isReport ? "" : `<section class="proc-part">
-      <h3 class="proc-part-title">二、SQL 查询与核验</h3>
-      <div class="log-columns">
-        <section><h3>SQL 查询</h3>${infoRows([["查询状态", sql.error ? "失败" : sql.columns ? "完成" : "未执行"], ["查询耗时", sql.columns ? duration(sql.latency_ms) : "未记录"], ["结果行数", (sql.rows || []).length], ["补查次数", rechecks.length], ["查询错误", errorText(sql.error)]])}
-        ${(alignment.sql_attempts || []).length ? `<details><summary>时间回退记录</summary><pre>${escapeHtml(JSON.stringify(alignment.sql_attempts, null, 2))}</pre></details>` : ""}
-        </section>
-        <section><h3>程序复核</h3>${reconciliationRows(alignment.reconciliation)}</section>
-      </div>
-    </section>`}`;
+
   document.querySelectorAll(".tabs button").forEach(btn => btn.addEventListener("click", () => {
     document.querySelectorAll(".tabs button").forEach(b => b.classList.remove("active"));
     document.querySelectorAll(".tab-panel").forEach(p => p.classList.remove("active"));
     btn.classList.add("active");
     document.getElementById("tab-" + btn.dataset.tab).classList.add("active");
   }));
-  if (detail.prev_case_id) document.getElementById("prev").href = `/runs/${runId}/cases/${detail.prev_case_id}`;
+  if (detail.prev_case_id) document.getElementById("prev").href = `/runs/${encodeURIComponent(runId)}/cases/${encodeURIComponent(detail.prev_case_id)}`;
   else document.getElementById("prev").style.opacity = "0.4";
-  if (detail.next_case_id) document.getElementById("next").href = `/runs/${runId}/cases/${detail.next_case_id}`;
+  if (detail.next_case_id) document.getElementById("next").href = `/runs/${encodeURIComponent(runId)}/cases/${encodeURIComponent(detail.next_case_id)}`;
   else document.getElementById("next").style.opacity = "0.4";
   const paintVerdict = (current) => {
     const selected = current.final_verdict || current.auto_verdict || "UNEVALUABLE";
@@ -1329,50 +2484,85 @@ async function renderCase() {
     });
   };
   paintVerdict(judgment);
-  renderAnnotationPanel(runId, caseId, judgment, caseAnnotations);
+  renderAnnotationPanel(runId, caseId, judgment, caseAnnotations, isDual);
   const saveVerdict = async (verdict) => {
     const chosen = verdict === judgment.auto_verdict ? null : verdict;
-    const payload = await api(`/api/runs/${runId}/cases/${caseId}/verdict`, {
+    const payload = await api(`/api/runs/${encodeURIComponent(runId)}/cases/${encodeURIComponent(caseId)}/verdict`, {
       method: "POST",
       body: JSON.stringify({ verdict: chosen }),
     });
     Object.assign(judgment, payload.judgment || {});
     paintVerdict(judgment);
     caseAnnotations = await loadCaseAnnotations(runId, caseId);
-    renderAnnotationPanel(runId, caseId, judgment, caseAnnotations);
+    renderAnnotationPanel(runId, caseId, judgment, caseAnnotations, isDual);
   };
   document.querySelectorAll(".verdict-btn").forEach(btn => {
     btn.onclick = () => saveVerdict(btn.dataset.verdict);
   });
 }
 
+function bindPlatformSlotEvents(slot) {
+  const loginForm = slotEl(slot, "loginForm");
+  if (loginForm) {
+    loginForm.onsubmit = event => {
+      loginSlotAccount(slot, event).catch(() => {});
+    };
+  }
+  const accountInput = slotEl(slot, "account");
+  if (accountInput) {
+    accountInput.addEventListener("input", () => syncSlotSavedPasswordUi(slot));
+  }
+  const passwordInput = slotEl(slot, "password");
+  if (passwordInput) {
+    passwordInput.addEventListener("input", () => syncSlotSavedPasswordUi(slot));
+  }
+  const captchaImg = slotEl(slot, "captcha");
+  if (captchaImg) captchaImg.onclick = () => showSlotCaptcha(slot);
+  const captchaRefresh = slotEl(slot, "captchaRefresh");
+  if (captchaRefresh) captchaRefresh.onclick = () => showSlotCaptcha(slot);
+  const clearSavedBtn = slotEl(slot, "clearSaved");
+  if (clearSavedBtn) clearSavedBtn.onclick = () => clearSlotSavedCredentials(slot);
+  const logoutBtn = slotEl(slot, "logout");
+  if (logoutBtn) logoutBtn.onclick = () => platformSlotAction(slot, () => logoutSlotAccount(slot));
+  const newSessionBtn = slotEl(slot, "newSession");
+  if (newSessionBtn) newSessionBtn.onclick = () => platformSlotAction(slot, () => createSlotSession(slot));
+  const confirmIdleBtn = slotEl(slot, "confirmIdle");
+  if (confirmIdleBtn) confirmIdleBtn.onclick = () => confirmSlotIdle(slot);
+}
+
 document.addEventListener("DOMContentLoaded", () => {
   const page = document.querySelector("main")?.dataset.page;
   if (page === "index") {
-    document.getElementById("scope").value = "sequential10";
-    document.getElementById("scope").onchange = applyCreateRunUi;
+    const scopeSelect = document.getElementById("scope");
+    scopeSelect.value = "sequential10";
+    scopeSelect.onchange = () => {
+      if (currentRunMode === "sql_benchmark" && scopeSelect.value === "report") {
+        setRunMode("report");
+        return;
+      }
+      applyCreateRunUi();
+    };
+    document.querySelectorAll("#run-mode-switch [data-run-mode]").forEach(btn => {
+      btn.onclick = () => setRunMode(btn.dataset.runMode);
+    });
+    const agentBInput = document.getElementById("agent-b-name");
+    if (agentBInput) {
+      agentBInput.addEventListener("input", () => {
+        agentBNameDirty = Boolean(agentBInput.value.trim());
+      });
+    }
     applyCreateRunUi();
     document.getElementById("load-water-loss-questions").onclick = () => {
       const input = document.getElementById("adhoc-text");
       input.value = [...new Set([...adhocQuestionList(), ...waterLossQuestions])].join("\n");
     };
-    document.getElementById("platform-login").onsubmit = event => {
-      loginWorkbenchAccount(event).catch(() => {});
-    };
-    document.getElementById("workbench-captcha").onclick = showPlatformCaptcha;
-    document.getElementById("workbench-captcha-refresh").onclick = showPlatformCaptcha;
-    document.getElementById("workbench-logout").onclick = () => platformAction(logoutWorkbenchAccount);
-    document.getElementById("new-platform-session").onclick = () => platformAction(createPlatformSession);
-    document.getElementById("confirm-idle").onclick = () => {
-      const value = document.getElementById("pending-platform-session").value;
-      const session = platformState.pending_sessions.find(item => item.ref === value);
-      if (!session) return;
-      const label = platformSessionLabel(session.ref);
-      const remote = session.session_id ? `会话 ${session.session_id}` : `任务 ${session.task_id}`;
-      if (!confirm(`已在业务网页确认「${label}」（${remote}）没有执行中的任务？`)) return;
-      return platformAction(() => api("/api/platform/confirm-idle", {method: "POST",
-        body: JSON.stringify({confirmed_idle: true, session_ref: session.ref, run_id: session.run_id})}));
-    };
+    bindPlatformSlotEvents("primary");
+    bindPlatformSlotEvents("secondary");
+    const templateSelect = slotEl("secondary", "templateSelect");
+    if (templateSelect) templateSelect.onchange = () => selectSecondaryTemplate();
+    const templateRefresh = slotEl("secondary", "templateRefresh");
+    if (templateRefresh) templateRefresh.onclick = () => loadSecondaryTemplates(true);
+
     document.getElementById("new-run").onclick = openDialog;
     document.getElementById("cancel").onclick = closeDialog;
     document.getElementById("confirm").onclick = startRun;
@@ -1380,6 +2570,8 @@ document.addEventListener("DOMContentLoaded", () => {
     window.addEventListener("pageshow", event => {
       if (event.persisted) {
         platformBusy = false;
+        slotUi.primary.busy = false;
+        slotUi.secondary.busy = false;
         renderIndex();
       }
     });
