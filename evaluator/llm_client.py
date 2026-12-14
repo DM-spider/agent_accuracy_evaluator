@@ -150,15 +150,26 @@ class LlmEvaluator:
         return LlmEvaluationResult.model_validate(data), notes
 
     def complete_json(self, messages: List[Dict[str, str]], *, max_tokens: Optional[int] = None) -> Dict[str, Any]:
-        """通用 JSON 补全，输出被截断时扩大预算重试一次。"""
+        """通用 JSON 补全：支持瞬时错误重试，输出被截断时扩大预算重试一次。"""
         budget = int(max_tokens or self.max_output_tokens)
-        for attempt in range(2):
-            payload = self._request(messages, max_tokens=budget)
+        max_budget = max(budget * 2, self.max_output_tokens * 2, 32000)
+        attempts = self.retries + 1
+        truncated_retried = False
+        attempt = 0
+        while True:
             try:
+                payload = self._request(messages, max_tokens=budget)
                 return json.loads(_strip_code_fence(self._extract_content(payload)))
+            except _Retryable:
+                if attempt < attempts - 1:
+                    attempt += 1
+                    self.sleep(float(attempt))
+                    continue
+                raise
             except _Truncated:
-                if attempt == 0:
-                    budget = min(max(budget * 2, 1600), 4000)
+                if not truncated_retried:
+                    truncated_retried = True
+                    budget = min(max(budget * 2, 1600), max_budget)
                     continue
                 raise
 

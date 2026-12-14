@@ -194,6 +194,8 @@ class PlatformConnection:
         else:
             profile = [self.slot, self.origin, identity.user_id, identity.org_id, self.template_id]
         self.profile_id = hashlib.sha256(json.dumps(profile, sort_keys=True).encode()).hexdigest()
+        owner_profile = [self.slot, self.origin, identity.user_id, identity.org_id]
+        self.owner_key = hashlib.sha256(json.dumps(owner_profile, sort_keys=True).encode()).hexdigest()
 
     def create_task(self, *, transport=None):
         """Create one task through the workbench's native task-area flow."""
@@ -231,7 +233,7 @@ class PlatformConnection:
         if not isinstance(response_data, dict):
             response_data = {}
         success_code = payload.get("respCode") in (None, "SUCCESS")
-        if not success_code or response_data.get("success") is False:
+        if not success_code or payload.get("success") is False or response_data.get("success") is False:
             raise PlatformSessionError("platform_task_failed", "业务平台拒绝创建任务")
         task_id = created_task_id(payload, credential)
         if not task_id:
