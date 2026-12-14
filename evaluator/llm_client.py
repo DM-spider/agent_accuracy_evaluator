@@ -51,7 +51,7 @@ class _Retryable(Exception):
         self.reason = reason
 
 
-class _Truncated(Exception):
+class _Truncated(ValueError):
     """输出被 max_tokens 截断：换更大的预算重试，而不是直接判无法评估。"""
 
 
@@ -131,14 +131,14 @@ class LlmEvaluator:
         return response.json()
 
     def _extract_content(self, payload: Dict[str, Any]) -> str:
-        choices = payload.get("choices") or []
-        if not choices:
+        choices = payload.get("choices") if isinstance(payload, dict) else None
+        if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
             raise ValueError("response has no choices")
         choice = choices[0]
         if str(choice.get("finish_reason") or "") == "length":
             raise _Truncated("finish_reason=length")
         message = choice.get("message") or {}
-        content = message.get("content")
+        content = message.get("content") if isinstance(message, dict) else None
         if not isinstance(content, str) or not content.strip():
             raise ValueError("response content is empty")
         return content

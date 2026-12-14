@@ -3,6 +3,7 @@ from datetime import datetime, timezone
 from io import BytesIO
 
 import httpx
+import pytest
 from openpyxl import load_workbook
 
 from evaluator import api
@@ -28,7 +29,7 @@ class ReportJudge:
         return {
             "confidence": 1,
             "clarification": "period" if text == "请问需要哪个月份？" else None,
-            "checks": {key: {"status": "MATCH", "reason": "符合检查要求", "evidence": text[:20]}
+            "checks": {key: {"status": "MATCH", "reason": "符合检查要求", "evidence": text[:180]}
                        for key in data["检查规则"]},
         }
 
@@ -94,11 +95,11 @@ def workbench_handler(messages, complete_source=True):
                                       headers={"Content-Type": "text/event-stream"})
             text = "请问需要哪个月份？"
         elif len(messages) == 2:
-            text = "产销差专项报告\n水量平衡项与归因结论。"
+            text = "龙华区 2026 年 9 月产销差专项报告\n水量平衡项与归因结论。"
         else:
             text = ""
             response["artifacts"] = [{"id": "report-file-1", "name": "balance.html",
-                                      "content": "<html><p>产销差专项报告，水量平衡项与归因结论。</p></html>"}]
+                                      "content": "<html><p>龙华区 2026 年 9 月产销差专项报告，水量平衡项与归因结论。</p></html>"}]
         if text:
             events.append({"type": "response.output_text.delta", "delta": text})
         events.append({"type": "response.completed", "response": response})
@@ -462,3 +463,127 @@ def test_implicit_and_explicit_report_api_diagnostics_and_no_retry(workbench, mo
     assert detail2["judgment"]["primary_issue_code"] == "LLM_CALL_FAILED"
     assert detail2["judgment"]["reason_label"] == "评估调用失败"
     assert "已禁用" in detail2["report_evaluation"]["summary"]
+    workbook = load_workbook(BytesIO(client.get(f"/api/runs/{run2_id}/export?format=xlsx").content))
+    assert workbook["报告题"]["C2"].value == "UNEVALUABLE"
+    assert all(row[2] == "待核验" and "已禁用" in row[3] for row in list(workbook["报告核验"].values)[1:])
+
+
+@pytest.mark.parametrize(("body", "quote"), [
+    ("本周暂无数据", "本"),
+    ("**本周**暂无数据", "**"),
+    ("本周待核验" * 36, "本周待核验" * 36 + "全部已发布"),
+    ("本周暂无数据", "本周**暂无数据"),
+    ("本周**尚未发布**全部数据", "发布全部数据"),
+    ("本周未**发布全部数据**", "发布全部数据"),
+    ("本周产销差为 123.45%", "23.45%"),
+    ("本周产销差为 123.45%", "本周产销差为 123"),
+    ("| 本周 | 暂无数据 |\n| 上周 | 已发布 |", "暂无数据 上周"),
+    ("本周产销差 98.5%", "本周产销差 98.6%"),
+    ("本周" + " " * 180 + "暂无数据", "本周 暂无数据"),
+])
+def test_unsubstantiated_quotes_cannot_qualify(body, quote):
+    from evaluator.report_evaluation import _match_evidence
+
+    assert not _match_evidence(quote, body)
+
+
+@pytest.mark.parametrize(("quote", "dimension"), [
+    ("数据", "period"),
+    ("本周暂无数据", "scope"),
+    ("感谢您的耐心等待", "period"),
+    ("本周授权范围产销差数据", "availability"),
+])
+def test_irrelevant_verbatim_quote_cannot_qualify(quote, dimension):
+    contract = report_catalog()[3]
+    context = build_run_context(datetime(2026, 12, 14, tzinfo=timezone.utc))
+    answer = AgentAnswer(case_id=contract.case_id, question=contract.question, text=quote, completion_status="completed")
+
+    class QuoteJudge(ReportJudge):
+        def complete_json(self, messages, **kwargs):
+            return {"confidence": 1, "checks": {
+                key: {"status": "MATCH", "reason": "符合要求", "evidence": quote}
+                for key in contract.report_spec.checks
+            }}
+
+    result, _ = evaluate_report(QuoteJudge(), contract, context, answer)
+    assert result["overall_verdict"] == "UNEVALUABLE"
+    assert result["primary_issue_code"] == "REPORT_EVIDENCE_INSUFFICIENT"
+    assert result["dimensions"][dimension]["status"] == "UNKNOWN"
+
+
+def test_delivery_mismatch_retains_secondary_judge_failure():
+    contract = report_catalog()[7]
+    context = build_run_context(datetime(2026, 12, 14, tzinfo=timezone.utc))
+    answer = AgentAnswer(case_id=contract.case_id, question=contract.question, text="已交付文件", completion_status="completed",
+                         response_body={"report_artifacts": [{"name": "wrong.html", "format": "html"}]})
+    result, _ = evaluate_report(None, contract, context, answer)
+    assert result["overall_verdict"] == "UNQUALIFIED"
+    assert result["issue_codes"] == ["REPORT_REQUIREMENTS_FAILED", "LLM_CALL_FAILED"]
+
+
+@pytest.mark.parametrize("payload", [
+    [],
+    {"choices": [None]},
+    {"choices": [{"finish_reason": "length"}]},
+    {"choices": [{"message": {"content": '{"confidence": 1}'}}]},
+    {"choices": [{"message": {"content": '{"confidence": 1, "checks": {}}'}}]},
+    {"choices": [{"message": {"content": '{"confidence": 1, "checks":{"body":{"status":"YES"}}}'}}]},
+])
+def test_malformed_model_responses_are_not_missing_report_evidence(payload):
+    from evaluator.llm_client import LlmEvaluator
+
+    contract = report_catalog()[3]
+    context = build_run_context(datetime(2026, 12, 14, tzinfo=timezone.utc))
+    answer = AgentAnswer(case_id=contract.case_id, question=contract.question, text="本周暂无数据", completion_status="completed")
+    judge = LlmEvaluator({"base_url": "https://example.com", "model": "m", "api_key": "secret"},
+                         transport=httpx.MockTransport(lambda request: httpx.Response(200, json=payload)))
+    try:
+        result, followup = evaluate_report(judge, contract, context, answer)
+    finally:
+        judge.close()
+    assert followup is None
+    assert result["overall_verdict"] == "UNEVALUABLE"
+    assert result["primary_issue_code"] == "LLM_RESPONSE_INVALID"
+    assert result["llm_status"] == "invalid_response"
+    assert result["llm_error"]
+
+
+def test_disabled_judge_never_qualifies_catalog_even_with_confirmed_delivery():
+    context = build_run_context(datetime(2026, 12, 14, tzinfo=timezone.utc))
+    for contract in report_catalog():
+        body = {"event_counts": {"response.completed": 1}}
+        if contract.report_spec.delivery != "inline":
+            body["report_artifacts"] = [{"name": "report", "format": contract.report_spec.delivery,
+                                         "content": "<p>正文</p>"}]
+        answer = AgentAnswer(case_id=contract.case_id, question=contract.question, text="正文",
+                             response_body=body, completion_status="completed")
+        result, followup = evaluate_report(None, contract, context, answer)
+        assert followup is None
+        assert result["overall_verdict"] == "UNEVALUABLE"
+        assert result["primary_issue_code"] == "LLM_CALL_FAILED"
+        assert all(result["dimensions"][key]["status"] == "UNKNOWN" for key in contract.report_spec.checks)
+
+
+def test_report_does_not_retry_remote_failure_with_bound_session(workbench, monkeypatch):
+    client, settings = workbench
+    assert settings["platform"]["retries"] == 2
+    messages = []
+    normal = workbench_handler(messages)
+
+    def handler(request):
+        if not messages:
+            return normal(request)
+        messages.append(json.loads(request.content))
+        return httpx.Response(200, headers={"Content-Type": "text/event-stream"},
+                              text='data: {"type":"response.failed","error":{"message":"timeout"}}\n\n')
+
+    connect_platform(monkeypatch, handler)
+    monkeypatch.setattr(api, "LlmEvaluator", ReportJudge)
+    ref = create(client).json()["ref"]
+    run_id = client.post("/api/runs", json={"session_ref": ref, "report_case_ids": ["RPT-009"]}).json()["run_id"]
+    api.state()["jobs"][run_id].join(timeout=4)
+    assert not api.state()["jobs"][run_id].is_alive()
+    assert [message["sessionId"] for message in messages] == ["", "report-session"]
+    detail = client.get(f"/api/runs/{run_id}/cases/RPT-009").json()
+    assert detail["result"]["retries"] == 0
+    assert detail["judgment"]["primary_issue_code"] == "REPORT_REQUEST_FAILED"

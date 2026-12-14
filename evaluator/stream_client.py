@@ -60,6 +60,8 @@ def output_text(response: dict) -> str:
 
 def public_remote_error(payload: dict, response: dict, credential: str) -> dict:
     raw = payload.get("error") or response.get("error") or {}
+    if not raw and (payload.get("message") or payload.get("code")):
+        raw = {"message": payload.get("message"), "code": payload.get("code")}
     if not raw:
         details = payload.get("incomplete_details") or response.get("incomplete_details")
         if isinstance(details, dict) and details.get("reason"):

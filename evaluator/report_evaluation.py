@@ -8,6 +8,7 @@ from datetime import date, timedelta
 from pathlib import PurePosixPath
 from urllib.parse import urlsplit
 
+from evaluator.llm_evaluation import LLM_FAILURE_CODES
 from evaluator.models import CaseContract, ReportSpec
 from evaluator.platform_session import STREAM_URL
 from evaluator.process_trace import parse_cli_invocations
@@ -267,33 +268,26 @@ def _normalize_with_spans(text: str):
     spans = []
     length = len(text)
     index = 0
-    at_line_start = True
+    wrappers = set()
+    for match in re.finditer(r"(\*\*|__|`)([^\r\n]{1,180}?)\1", text):
+        wrappers.update(range(match.start(), match.start(2)))
+        wrappers.update(range(match.end(2), match.end()))
     while index < length:
         ch = text[index]
-        if text[index:index + 2] in {"**", "__"}:
-            index += 2
+        if index in wrappers:
+            index += 1
             continue
-        if at_line_start and ch == "#":
-            while index < length and text[index] == "#":
-                index += 1
-            at_line_start = False
-            continue
-        if ch in {"\r", "\n"}:
-            at_line_start = True
+        if ch == "#" and (index == 0 or text[index - 1] in "\r\n"):
+            heading = re.match(r"#{1,6}[ \t]", text[index:index + 7])
+            if heading:
+                index += heading.end()
+                continue
+        if ch.isspace() or ch == "|":
             if chars and chars[-1] != " ":
                 chars.append(" ")
                 spans.append(index)
             index += 1
             continue
-        if ch in {" ", "\t", "\u3000", "`", "|"}:
-            if ch not in {" ", "\t", "\u3000"}:
-                at_line_start = False
-            if chars and chars[-1] != " ":
-                chars.append(" ")
-                spans.append(index)
-            index += 1
-            continue
-        at_line_start = False
         chars.append(ch)
         spans.append(index)
         index += 1
@@ -303,23 +297,55 @@ def _normalize_with_spans(text: str):
     return "".join(chars), spans
 
 
+def _quote_position(quote, text):
+    start = text.find(quote)
+    while start >= 0:
+        end = start + len(quote)
+        left = text[max(0, start - 4):start].rstrip("*_`")[-1:]
+        right = text[end:end + 4].lstrip("*_`")[:1]
+        if not (left in {"不", "未", "无", "没", "非"}
+                or quote[0].isdigit() and (left.isdigit() or left in {".", "-", "−"})
+                or quote[-1].isdigit() and (right.isdigit() or right == ".")):
+            return start
+        start = text.find(quote, start + 1)
+    return -1
+
+
 def _match_evidence(evidence: str, body: str) -> str:
     """Verify quote is grounded in body; allow whitespace/markdown formatting differences and map back to body text."""
-    cleaned = str(evidence or "").strip()[:180]
-    if not cleaned or not body:
+    cleaned = evidence.strip() if isinstance(evidence, str) else ""
+    if not body or len(cleaned) > 180 or sum(ch.isalnum() for ch in cleaned) < 2:
         return ""
-    if cleaned in body:
+    if _quote_position(cleaned, body) >= 0:
         return cleaned
     norm_quote, _ = _normalize_with_spans(cleaned)
-    if len(norm_quote.replace(" ", "")) < 4:
+    if sum(ch.isalnum() for ch in norm_quote) < 4:
         return ""
     norm_body, spans = _normalize_with_spans(body)
-    pos = norm_body.find(norm_quote)
+    pos = _quote_position(norm_quote, norm_body)
     if pos < 0:
         return ""
     start = spans[pos]
     end = spans[pos + len(norm_quote) - 1] + 1
-    return body[start:end].strip()[:180]
+    fragment = body[start:end]
+    if len(fragment) > 180 or re.search(r"\|[ \t]*\r?\n[ \t]*\||\n[ \t]*#{1,6}\s", fragment):
+        return ""
+    return fragment
+
+
+def _supports_dimension(key, quote, spec):
+    if key == "period":
+        return bool(re.search(r"\d{4}|\d+[./-]\d+|[年月周日季天旬]|星期|礼拜|近期|最近一期|最新一期", quote))
+    if key == "scope":
+        if spec.scope:
+            return spec.scope.removesuffix("区").removesuffix("整体") in quote
+        return bool(re.search(r"授权|权限|范围|组织|集团|公司|全市|区|水务|水厂|单位|全网|全域|全量", quote))
+    if key == "availability":
+        return bool(re.search(
+            r"[有无没].{0,6}数据|数据.{0,6}[有无缺齐]|发布|查到|查无|查得|可用|缺失|缺口|暂无|更新|覆盖|"
+            r"截至|截止|尚无|未出|出数|已出|可查|可获取|未获取|为空|未入库|已入库|[%％]", quote
+        ))
+    return True
 
 
 def _sanitize_llm_error(llm, exc: Exception) -> str:
@@ -375,12 +401,13 @@ def _semantic_checks(llm, spec, question, period, body, source, use_file):
         "正文判定使用题目检查规则。题目允许只说明无数据时，清楚说明期望组织和期间未发布或查无可用数据即可。"
         "只返回文件且正文不可见时，由系统处理证据不足。"
         "只根据明确文字核验各项。不得凭正文断定外部数据真值、文件已保存、任务已派发或数据已重新查询。"
-        "每个 MATCH 必须附不超过 180 字的正文逐字引文。不足以核验时填 UNKNOWN。"
+        "每个 MATCH 必须附不超过 180 字、直接支持该项的正文逐字引文。期间须引用日期或时间表述，"
+        "范围须引用组织或授权范围，数据可用性须引用实际状态。不得仅引用标题或通用套话。不足以核验时填 UNKNOWN。"
     )
     budget = max(2400, min(int(getattr(llm, "max_output_tokens", 8000) or 8000), 4000))
     try:
         result = llm.complete_json([{"role": "system", "content": system}, {"role": "user", "content": user}], max_tokens=budget)
-    except (json.JSONDecodeError, ValueError) as exc:
+    except ValueError as exc:
         err = _sanitize_llm_error(llm, exc)
         reason = "评估 LLM 返回非法结构，无法自动核验报告正文。"
         return (
@@ -409,7 +436,7 @@ def _semantic_checks(llm, spec, question, period, body, source, use_file):
     else:
         try:
             confidence = float(raw_conf) if raw_conf is not None else None
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             confidence = None
     if confidence is None or not math.isfinite(confidence) or not (0 <= confidence <= 1):
         reason = "评估 LLM 返回无效置信度，无法自动核验报告正文。"
@@ -428,16 +455,23 @@ def _semantic_checks(llm, spec, question, period, body, source, use_file):
              "reason": reason, "confidence": round(confidence, 4)},
         )
     evaluated = result.get("checks")
-    if evaluated is None:
-        evaluated = {}
-    if not isinstance(evaluated, dict):
+    clarification = result.get("clarification")
+    valid_clarification = clarification in ("period", "scope", "both", "source")
+    if not isinstance(evaluated, dict) or not (
+        (valid_clarification and not evaluated and spec.period != "unspecified")
+        or all(
+            isinstance(item := evaluated.get(key), dict)
+            and str(item.get("status")).strip().upper() in {"MATCH", "MISMATCH", "UNKNOWN"}
+            and isinstance(item.get("reason"), str) and item["reason"].strip()
+            for key in spec.checks
+        )
+    ):
         reason = "评估 LLM 返回非法检查项结构，无法自动核验报告正文。"
         return (
             {key: check("UNKNOWN", reason) for key in spec.checks},
             None,
             {"llm_status": "invalid_response", "issue_code": "LLM_RESPONSE_INVALID", "reason": reason, "error": "invalid_checks"},
         )
-    clarification = result.get("clarification")
     checks = {key: check("UNKNOWN", "评估模型未返回该检查项结论。") for key in spec.checks}
     for key in checks:
         evaluation = evaluated.get(key)
@@ -446,14 +480,16 @@ def _semantic_checks(llm, spec, question, period, body, source, use_file):
         status = str(evaluation.get("status") or "").strip().upper()
         matched_evidence = _match_evidence(evaluation.get("evidence"), body)
         reason = str(evaluation.get("reason") or "").strip()[:160]
-        if reason and status in {"MATCH", "MISMATCH", "UNKNOWN"}:
-            if status == "MATCH" and not matched_evidence:
-                checks[key] = check("UNKNOWN", f"模型判为通过但引文未在正文中定位到，需人工复核（原依据：{reason}）"[:160])
-                continue
-            checks[key] = check(status, reason, matched_evidence)
+        if status == "MATCH" and not matched_evidence:
+            checks[key] = check("UNKNOWN", f"模型判为通过但引文未在正文中定位到，需人工复核（原依据：{reason}）"[:160])
+            continue
+        if status == "MATCH" and not _supports_dimension(key, matched_evidence, spec):
+            checks[key] = check("UNKNOWN", "引文缺少该检查项所需信息，需人工复核。", matched_evidence)
+            continue
+        checks[key] = check(status, reason, matched_evidence)
     return (
         checks,
-        clarification if clarification in ("period", "scope", "both", "source") else None,
+        clarification if valid_clarification else None,
         {"llm_status": "evaluated", "confidence": round(confidence, 4)},
     )
 
@@ -526,13 +562,15 @@ def evaluate_report(llm, contract, context, answer, source="", first_answer=None
     verdict = ("UNEVALUABLE" if has_failure else "PARTIAL" if statuses >= {"MATCH", "MISMATCH"}
                else "UNQUALIFIED" if "MISMATCH" in statuses else "UNEVALUABLE" if "UNKNOWN" in statuses else "QUALIFIED")
     semantic_issue = semantic_meta.get("issue_code")
-    llm_issue = semantic_issue if semantic_issue in {"LLM_CALL_FAILED", "LLM_INPUT_TOO_LARGE", "LLM_RESPONSE_INVALID"} else None
+    llm_issue = semantic_issue if semantic_issue in LLM_FAILURE_CODES else None
     issue = (
         "REPORT_REQUEST_FAILED" if has_failure else "REPORT_REQUIREMENTS_FAILED" if "MISMATCH" in statuses
         else (llm_issue or "REPORT_EVIDENCE_INSUFFICIENT") if "UNKNOWN" in statuses else None
     )
     issue_codes = [issue] if issue else []
-    if issue == llm_issue and any(
+    if llm_issue and issue != llm_issue:
+        issue_codes.append(llm_issue)
+    if llm_issue and any(
         key not in spec.checks and entry["status"] == "UNKNOWN" for key, entry in checks.items()
     ):
         issue_codes.append("REPORT_EVIDENCE_INSUFFICIENT")
@@ -541,7 +579,7 @@ def evaluate_report(llm, contract, context, answer, source="", first_answer=None
     ))
     if has_failure:
         final_summary = failure_reason
-    elif issue in {"LLM_CALL_FAILED", "LLM_INPUT_TOO_LARGE", "LLM_RESPONSE_INVALID"} and semantic_meta.get("reason"):
+    elif issue in LLM_FAILURE_CODES and semantic_meta.get("reason"):
         final_summary = semantic_meta["reason"]
     elif semantic_meta.get("llm_status") == "low_confidence" and verdict == "UNEVALUABLE" and semantic_meta.get("reason"):
         final_summary = semantic_meta["reason"]
