@@ -124,6 +124,30 @@ const {chromium} = require('playwright');
       }
       assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false, `overflow at ${width}`);
     }
+    // 双智能体对比表同样使用结果列：长标签（智能体 A 胜）与“已改判”也必须同行并排。
+    await page.setViewportSize({width: 1440, height: 1000});
+    await page.evaluate(() => new Promise(resolve => {
+      const cases = [{case_id: 'CX01', auto_verdict: 'B_WIN', manual_verdict: 'A_WIN', final_verdict: 'A_WIN', question: '问题一', consistency: 'CONSISTENT', primary_issue_code: 'WRONG_VALUE'}];
+      window.fetch = async () => new Response(JSON.stringify({cases}), {status: 200, headers: {'Content-Type': 'application/json'}});
+      window.__run.renderCaseTable('R1', true, 'COMPLETED').then(resolve);
+    }));
+    for (const width of [1440, 768, 390]) {
+      await page.setViewportSize({width, height: 1000});
+      const cells = await page.locator('.result-cell:has(.verdict-stamp)').evaluateAll(nodes => nodes.map(node => {
+        const stampEl = node.querySelector('.verdict-stamp');
+        const stamp = stampEl.getBoundingClientRect();
+        const tag = node.querySelector('.result-tag').getBoundingClientRect();
+        return {stamp, tag};
+      }));
+      assert.equal(cells.length, 1);
+      for (const box of cells) {
+        const apart = box.stamp.right <= box.tag.left || box.tag.right <= box.stamp.left || box.stamp.bottom <= box.tag.top || box.tag.bottom <= box.stamp.top;
+        assert.equal(apart, true, `dual stamp overlaps tag at ${width}`);
+        assert.ok(box.stamp.right <= box.tag.left, `dual stamp sits to the left of the tag at ${width}`);
+        assert.ok(box.stamp.bottom > box.tag.top && box.stamp.top < box.tag.bottom, `dual stamp stays on the badge line at ${width}`);
+      }
+      assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false, `dual overflow at ${width}`);
+    }
     assert.deepEqual(errors, []);
     console.log('PASS: result summary, full reasons, numeric differences, evidence escaping, filters, sorting, empty states and desktop/tablet/mobile overflow');
   } finally { await browser.close(); }

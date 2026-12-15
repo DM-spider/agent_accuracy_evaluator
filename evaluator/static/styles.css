@@ -327,7 +327,7 @@ tr.clickable:hover { background: var(--bg-hover-row); }
 #case-table th:nth-child(3), #case-table td:nth-child(3) { width: 110px; }
 #case-table .dual-case-table { min-width: 860px; }
 #case-table .dual-case-table th:nth-child(1), #case-table .dual-case-table td:nth-child(1) { width: 78px; }
-#case-table .dual-case-table th:nth-child(2), #case-table .dual-case-table td:nth-child(2) { width: 104px; }
+#case-table .dual-case-table th:nth-child(2), #case-table .dual-case-table td:nth-child(2) { width: 170px; }
 #case-table .dual-case-table th:nth-child(3), #case-table .dual-case-table td:nth-child(3) { width: 86px; }
 #case-table .dual-case-table th:nth-child(4), #case-table .dual-case-table td:nth-child(4) { width: 30%; }
 #case-table .dual-case-table th:nth-child(5), #case-table .dual-case-table td:nth-child(5) { width: 130px; white-space: nowrap; }
