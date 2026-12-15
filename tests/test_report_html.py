@@ -68,7 +68,7 @@ def test_manual_override_preserves_auto_evidence_and_all_cases(tmp_path):
     repo = ReportRepo(tmp_path, [entry(manual_verdict="QUALIFIED", review={"note": "业务已复核"}), entry("LS-2", "PARTIAL"), entry("DMA-3", "UNEVALUABLE")])
     html = build_report(repo, "r", [])
     assert "合格 1 / 可评估 2 题" in html
-    assert "人工调整：不合格 → 合格" in html
+    assert "人工复核改判：不合格 → 合格" in html
     assert "业务已复核" in html
     assert "以下维度和差异保留自动评估记录" in html
     assert "data-case-row" not in html
@@ -203,7 +203,7 @@ def test_existing_export_endpoint_returns_new_report(tmp_path, monkeypatch):
     assert response.status_code == 200
     assert "text/html" in response.headers["content-type"]
     assert re.search(r'filename="report_\d{8}_\d{4}\.html"', response.headers["content-disposition"])
-    assert "回答合格率" in response.text
+    assert "核验合格率" in response.text
     assert "标准化差值" in response.text
 
 

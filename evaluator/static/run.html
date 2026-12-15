@@ -1,16 +1,15 @@
-﻿<!DOCTYPE html>
+<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
-  <link rel="icon" href="data:,">
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <link rel="icon" href="data:,">
-  <title>测评概览</title>
-  <link rel="stylesheet" href="/static/styles.css?v=dual-agent">
+  <title>测评概览 · 漏损智能体测评台</title>
+  <link rel="stylesheet" href="/static/styles.css?v=redesign">
 </head>
 <body>
   <header class="topbar">
-    <div class="brand">漏损问数核验台 <small>Overview</small></div>
+    <div class="brand">漏损智能体测评台</div>
     <nav class="nav">
       <a class="btn ghost" href="/">全部批次</a>
       <button class="btn ghost" id="export-json">导出 JSON</button>
@@ -19,19 +18,29 @@
     </nav>
   </header>
   <main class="page" data-page="run">
-    <p class="kicker" id="run-meta">运行中</p>
-    <div id="run-progress" class="progress-panel" hidden></div>
-    <h1 id="run-title">评估指标</h1>
-    <p class="run-subtitle" id="run-subtitle" hidden></p>
-    <div class="grid metrics" id="metric-cards"></div>
-    <div class="status-strip" id="status-summary"></div>
-    <div class="card" id="diagnostics-card">
-      <h2 id="diagnostics-title">问题定位</h2>
-      <div class="dimension-strip" id="dimension-metrics"></div>
-      <p class="kicker" id="primary-issues"></p>
+    <div class="run-head">
+      <div class="run-head-main">
+        <span id="run-mode-badge"></span>
+        <h1 id="run-title">测评概览</h1>
+      </div>
+      <p class="kicker" id="run-meta">运行中</p>
+      <p class="run-subtitle" id="run-subtitle" hidden></p>
+      <div class="load-strip" id="run-progress" hidden></div>
     </div>
-    <div class="card">
-      <h2>题目结果</h2>
+
+    <div class="grid metrics" id="metric-cards"></div>
+    <div id="kpi-help"></div>
+
+    <section class="card conclusion-card" aria-label="结论分布">
+      <h2>结论分布</h2>
+      <div id="status-summary"></div>
+    </section>
+
+    <div class="card" id="diagnostics-card">
+      <div class="diagnostics-head">
+        <h2>题目结果</h2>
+        <span class="case-count" id="case-count"></span>
+      </div>
       <div class="filters">
         <input id="q" placeholder="题号 / 问题关键词">
         <select id="status">
@@ -48,10 +57,12 @@
           <option value="detail">明细</option>
           <option value="report">报告</option>
         </select>
+        <button type="button" class="quick-chip" data-quick-filter="failed" aria-pressed="false">仅看未通过</button>
+        <button type="button" class="quick-chip" data-quick-filter="review" aria-pressed="false">仅看待复核</button>
       </div>
       <div id="case-table"></div>
     </div>
   </main>
-  <script src="/static/app.js?v=dual-agent"></script>
+  <script type="module" src="/static/app.js?v=redesign"></script>
 </body>
 </html>
