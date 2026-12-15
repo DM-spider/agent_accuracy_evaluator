@@ -628,7 +628,7 @@ def test_dual_agent_run_verdict_sql_recheck_and_exports(tmp_path, monkeypatch):
     assert "产销差率" in html
     assert "智能体 A 执行过程（漏损专项 A）" in html
     assert "智能体 B 执行过程（水务通用助手B）" in html
-    assert "人工调整：智能体 A 胜 → 智能体 B 胜" in html
+    assert "人工复核改判：智能体 A 胜 → 智能体 B 胜" in html
     assert "经业务核实 B 正确" in html
     assert 'value="A_WIN"' in html and 'value="B_WIN"' in html and 'value="TIE_CONSISTENT"' in html
     assert 'value="BOTH_POOR"' in html and 'value="UNEVALUABLE"' in html

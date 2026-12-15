@@ -244,10 +244,10 @@ def duration(ms):
 def _reference_status_label(status):
     return {
         "ok": "基准可用",
-        "true_zero": "完整取数且允许为空（真零）",
+        "true_zero": "基准为空值（真零）",
         "partial_missing": "部分缺失，口径待确认",
         "caliber_conflict": "口径冲突，需确认",
-        "source_unavailable": "源端阻塞",
+        "source_unavailable": "数据源异常",
         "fetch_error": "取数失败",
     }.get(str(status or ""), str(status or "未记录"))
 
@@ -261,7 +261,7 @@ def reference_evidence_html(detail):
     if bundle.get("error"):
         notes.append(f'<div class="notice">参考基准取数失败：{h(bundle["error"])}</div>')
     if bundle.get("unavailable_reason"):
-        notes.append(f'<div class="notice">源端阻塞：{h(bundle["unavailable_reason"])}</div>')
+        notes.append(f'<div class="notice">数据源异常：{h(bundle["unavailable_reason"])}</div>')
     if bundle.get("status") in {"partial_missing", "caliber_conflict"}:
         notes.append(f'<div class="notice">基准状态：{h(_reference_status_label(bundle.get("status")))}。差异需按口径说明复核。</div>')
     if bundle.get("missing_entities"):
@@ -300,15 +300,15 @@ def reference_evidence_html(detail):
             h((item.get("answer_span") or item.get("reason") or "")[:200]),
         ])
     alignment_html = (
-        table(["阶段A状态", "表", "行键", "字段", "基准值", "智能体值", "证据"], aligned_rows, "diff-table")
-        if aligned_rows else '<p class="empty">阶段 A 未发现确定性差异。</p>'
+        table(["自动比对状态", "表", "行键", "字段", "基准值", "智能体值", "证据"], aligned_rows, "diff-table")
+        if aligned_rows else '<p class="empty">自动比对未发现差异。</p>'
     )
     meta = (
         f'<p class="note">来源 {h(bundle.get("source_type"))} · 参考集 {h(bundle.get("reference_set_id") or "未记录")} · '
         f'状态 {h(_reference_status_label(bundle.get("status")))} · 口径 {h(bundle.get("caliber_state"))} · '
         f'取数耗时 {duration(bundle.get("latency_ms"))}</p>'
     )
-    return meta + "".join(notes) + "".join(tables_html) + calibers_html + '<h3>阶段 A 差异证据</h3>' + alignment_html
+    return meta + "".join(notes) + "".join(tables_html) + calibers_html + '<h3>自动比对差异证据</h3>' + alignment_html
 
 
 def hybrid_summary_html(detail):
@@ -328,7 +328,7 @@ def hybrid_summary_html(detail):
          h(item.get("necessity") or ""), h(item.get("impact") or ""), h(item.get("reason") or "")]
         for item in judgments
     ]
-    table_html = table(["条目ID", "差异项", "必要性", "影响", "阶段B理由"], rows) if rows else ""
+    table_html = table(["条目ID", "差异项", "必要性", "影响", "复核理由"], rows) if rows else ""
     return (
         f'<p class="note">展示结论：{h(DISPLAY_GRADE_LABELS.get(grade, grade))} · 模型原始结论：{h(data.get("original_verdict") or data.get("overall_verdict") or "")}'
         f' · 程序改判：{h(data.get("override_reason") or "无")}</p>'
@@ -659,7 +659,7 @@ def case_html(case, index, contract, process, process_review):
     is_report = bool(contract.get("report_spec"))
     warnings = []
     if judgment.get("manual_verdict") and judgment["manual_verdict"] != judgment["auto_verdict"]:
-        warnings.append(f'<div class="notice">人工调整：{h(VERDICTS[judgment["auto_verdict"]])} → {h(VERDICTS[final])}。以下维度和差异保留自动评估记录。复核备注：{h(review.get("note") or "未记录")}。</div>')
+        warnings.append(f'<div class="notice">人工复核改判：{h(VERDICTS[judgment["auto_verdict"]])} → {h(VERDICTS[final])}。以下维度和差异保留自动评估记录。复核备注：{h(review.get("note") or "未记录")}。</div>')
     elif review.get("note"):
         warnings.append(f'<p class="note">复核备注：{h(review["note"])}</p>')
     sql = detail.get("sql_snapshot") or {}
@@ -670,7 +670,7 @@ def case_html(case, index, contract, process, process_review):
         if ref_status == "fetch_error":
             warnings.append('<div class="notice">参考基准取数失败，本题不评分，不能据此判定智能体答错。</div>')
         elif ref_status == "source_unavailable":
-            warnings.append('<div class="notice">源端阻塞：仅核验智能体是否诚实说明阻塞，业务能力仍需另行评估。</div>')
+            warnings.append('<div class="notice">数据源异常：仅核验智能体是否诚实说明阻塞，业务能力仍需另行评估。</div>')
         elif ref_status in {"partial_missing", "caliber_conflict"}:
             warnings.append('<div class="notice">基准存在缺失或口径冲突，差异必须结合口径说明复核。</div>')
         elif reference_bundle.get("caliber_state") == "pending_confirmation":
@@ -736,7 +736,7 @@ def case_html(case, index, contract, process, process_review):
                 reference_bundle.get("error")
                 or reference_bundle.get("unavailable_reason")
                 or reference_bundle.get("expected_summary")
-                or "本题无结构化基准表，按防编造或说明规则核验。"
+                or "本题无结构化基准表，按防幻觉或说明规则核验。"
             )
             compare_block = (
                 '<div class="compare-grid">'
@@ -748,7 +748,7 @@ def case_html(case, index, contract, process, process_review):
             artifact_meta
             + '<h3>回答 vs 数据接口基准</h3>'
             + compare_block
-            + '<h3>阶段 B 必要性判断</h3>'
+            + '<h3>差异必要性判断</h3>'
             + hybrid_summary_html(detail)
             + '<h3>基准证据</h3>'
             + reference_evidence_html(detail)
@@ -771,7 +771,7 @@ def case_html(case, index, contract, process, process_review):
             for snapshot in detail.get("sql_rechecks") or []
         )
         content = (
-            f'<p class="note">模型判断置信度：{confidence}；置信度不代表回答合格率。</p>'
+            f'<p class="note">模型判断置信度：{confidence}；置信度不代表核验合格率。</p>'
             + '<h3>回答 vs 标准值</h3>'
             + comparison_html(contract, (detail.get("agent_answer") or {}).get("text"), sql)
             + '<h3>七维核验</h3>'
@@ -930,7 +930,7 @@ def _dual_case_html(case, index, contract, agent_a_name, agent_b_name):
         auto_label = DUAL_VERDICT_LABELS.get(judgment["auto_verdict"], judgment["auto_verdict"])
         final_label = DUAL_VERDICT_LABELS.get(final, final)
         warnings.append(
-            f'<div class="notice">人工调整：{h(auto_label)} → {h(final_label)}。'
+            f'<div class="notice">人工复核改判：{h(auto_label)} → {h(final_label)}。'
             f'以下六维与差异保留自动评估记录。复核备注：{h(review.get("note") or "未记录")}。</div>'
         )
     elif review.get("note"):
@@ -1314,7 +1314,7 @@ def build_report(repo, run_id, contracts):
             f'评判 {h(run_summary.get("judge_mode") or "v2")}。</div>'
             f'<p class="note">基准状态：{h(status_text)} · '
             f'展示结论：{h("、".join(f"{DISPLAY_GRADE_LABELS.get(key, key)} {value}" for key, value in grade_dist.items()) or "无")} · '
-            f'防编造：{h(anti_text)}</p>'
+            f'防幻觉率：{h(anti_text)}</p>'
         )
     if counts["UNQUALIFIED"] or counts["PARTIAL"]:
         title = ("数据接口基准：部分回答尚未通过核验，需核对后再使用" if reference_run
@@ -1337,7 +1337,7 @@ def build_report(repo, run_id, contracts):
         warnings += f'<div class="notice">批次状态：{h(RUN_STATUSES.get(run_status, run_status))}。计划 {total} 题，已记录 {len(cases)} 题，尚未记录 {max(total - len(cases), 0)} 题；当前结果为阶段性结果。</div>'
     manual_count = sum(bool(j.get("manual_verdict") and j["manual_verdict"] != j["auto_verdict"]) for _, _, j in cases)
     if manual_count:
-        warnings += f'<p class="note">{manual_count} 题存在人工调整，汇总按最终结论统计；自动评估维度与差异仍保留。</p>'
+        warnings += f'<p class="note">{manual_count} 题存在人工复核改判，汇总按最终结论统计；自动评估维度与差异仍保留。</p>'
     head = metrics["headline"]
     overview_class = "overview-pass" if evaluable and qualified == evaluable else "overview-review" if not counts["UNQUALIFIED"] and not counts["PARTIAL"] else ""
     def _tone(value):
@@ -1347,9 +1347,9 @@ def build_report(repo, run_id, contracts):
         return "pass" if parsed >= 1 else "fail" if parsed <= 0 else "warn"
 
     cards = [
-        ("报告合格率" if report_run else "回答合格率", rate(head["accuracy"]), f"合格 {qualified} / 可评估 {evaluable} 题", _tone(head["accuracy"])),
-        ("请求完成率" if report_run else "回答完成率", rate(head["pass_rate"]), f"已返回回答 {generated} / 计划 {total} 题", ""),
-        ("可评估率", rate(head["assessability"]), f"可评估 {evaluable} / 已记录 {len(cases)} 题", ""),
+        ("核验合格率", rate(head["accuracy"]), f"合格 {qualified} / 可评估 {evaluable} 题", _tone(head["accuracy"])),
+        ("作答完成率", rate(head["pass_rate"]), f"已返回回答 {generated} / 计划 {total} 题", ""),
+        ("有效评估率", rate(head["assessability"]), f"可评估 {evaluable} / 已记录 {len(cases)} 题", ""),
     ]
     if not report_run:
         cards.append(("已记录差异", f"{difference_count} 条", "保存的自动评估明细，非问题题数", ""))
@@ -1391,15 +1391,15 @@ def build_report(repo, run_id, contracts):
     css = (Path(__file__).parent / "static" / "report.css").read_text(encoding="utf-8")
     status_summary = " · ".join(f"{label} {counts[key]} 题" for key, label in VERDICTS.items())
     method = (
-        '<ul class="formula"><li>报告合格率为最终合格题数除以可评估题数。</li>'
+        '<ul class="formula"><li>核验合格率为最终合格题数除以可评估题数。</li>'
         '<li>报告按正文、期间、交付与题目要求核验。平台结构化文件记录可证明返回了产物信息，文件可打开性以实际核验为准。</li>'
         '<li>本评测衡量报告交付和内容要求的符合性。指标真值需要独立业务基准。</li></ul>'
         if report_run else '<ul class="formula"><li>数据接口基准使用冻结参考集或审核过的只读 CLI 取数，不连接业务数据库、不执行 SQL 补查。</li>'
-        '<li>阶段 A 确定性对齐只把唯一精确匹配/受控别名作为硬结论；模糊匹配进入待复核，不直接判错。</li>'
-        '<li>阶段 B 只引用阶段 A 的条目 ID 判断差异必要性；程序按固定顺序合成最终结论与展示等级。</li>'
-        '<li>取数失败或智能体未完成记为无法评估；源端阻塞只核验防编造，不据此评价业务能力。</li>'
-        '<li>回答合格率仍为合格题数 / 可评估题数；防编造得分单独展示，不替代主指标。</li></ul>'
-        if reference_run else '<ul class="formula"><li>回答合格率：最终合格题数 / 可评估题数。不是数值单元格准确率。</li><li>回答完成率：已返回回答题数 / 计划题数。成功返回不代表回答正确。</li><li>可评估率：可评估题数 / 已记录题数；未记录题数单独展示。零分母显示暂无可评估样本。</li><li>最终结论使用持久化模型评估与人工调整；七维诊断和差异使用原自动评估记录。</li><li>标准化差值 = 回答值 − 基准值；差异率 = 差值 / 基准值绝对值。未标准化不计算；零基准不计算差异率。</li><li>模型判断置信度不等于准确率；七维一致率不能取平均替代回答合格率。</li></ul>'
+        '<li>自动比对只把唯一精确匹配/受控别名作为硬结论；模糊匹配进入待复核，不直接判错。</li>'
+        '<li>差异必要性判断只引用自动比对的条目 ID；程序按固定顺序合成最终结论与展示等级。</li>'
+        '<li>取数失败或智能体未完成记为无法评估；数据源异常只核验防幻觉，不据此评价业务能力。</li>'
+        '<li>核验合格率仍为合格题数 / 可评估题数；防幻觉率单独展示，不替代主指标。</li></ul>'
+        if reference_run else '<ul class="formula"><li>核验合格率：最终合格题数 / 可评估题数。不是数值单元格准确率。</li><li>作答完成率：已返回回答题数 / 计划题数。成功返回不代表回答正确。</li><li>有效评估率：可评估题数 / 已记录题数；未记录题数单独展示。零分母显示暂无可评估样本。</li><li>最终结论使用持久化模型评估与人工复核改判；七维诊断和差异使用原自动评估记录。</li><li>标准化差值 = 回答值 − 基准值；差异率 = 差值 / 基准值绝对值。未标准化不计算；零基准不计算差异率。</li><li>模型判断置信度不等于准确率；七维一致率不能取平均替代核验合格率。</li></ul>'
     )
     return f'''<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>智能体评估报告 · {h(run_id)}</title><style>{css}</style></head><body>
 <div class="toolbar"><span>智能体评估报告 · 可离线阅读</span><button type="button" id="expand">展开全部证据</button><button type="button" id="collapse">收起证据</button><button type="button" id="print">打印 / 另存 PDF</button></div><main class="report">

@@ -1,4 +1,5 @@
 // Start python -m tests.ui_login_fixture first. Only synthetic accounts on this fixture.
+// 改造后的信息架构：平台登录在顶栏胶囊滑出的连接抽屉中；发起测评为三步分步流程；首页按模式 Tab 筛选历史批次。
 const {chromium} = require('playwright');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -10,6 +11,15 @@ if (output) fs.mkdirSync(output, {recursive:true});
   assert.deepEqual(await (await fetch(base+'/fixture')).json(), {mock:true});
   const browser = await chromium.launch({headless:true, channel:'chrome'});
   try {
+    const openConnector = async (page, slot = 'primary') => {
+      await page.click(`[data-connector-slot=${slot}]`);
+      await page.locator('#connector-drawer.open').waitFor();
+    };
+    const closeConnector = async page => {
+      await page.click('#connector-close');
+      await page.locator('#connector-drawer.open').waitFor({state:'detached'}).catch(() => {});
+    };
+
     for (const mode of ['secondary','primary','dual_agent','report']) {
       const context = await browser.newContext();
       const page = await context.newPage();
@@ -47,7 +57,6 @@ if (output) fs.mkdirSync(output, {recursive:true});
           if (output) {
             // Avoid compositing repeated tiles on short headless displays.
             await page.evaluate(() => window.scrollTo(0,0));
-            if (name === 'login' && width < 1000) await page.locator('#platform-login').scrollIntoViewIfNeeded();
             await page.screenshot({path:output+'/'+name+'-'+width+'.png', clip:{x:0,y:0,width,height:width===390?750:860}, maskColor:'#d6e2e3', mask:[page.locator('.platform-referer:visible, .platform-login input:not([type=checkbox]):visible')]});
           }
         }
@@ -61,13 +70,22 @@ if (output) fs.mkdirSync(output, {recursive:true});
         await page.press('#workbench-vcode'+suffix,'Enter');
         await page.waitForSelector('#workbench-logout'+suffix,{timeout:1500}).catch(async () => {throw Error(await page.textContent('#platform-error'+suffix)+' '+errors);});
       };
+      const pickModeTab = async m => {
+        await page.click(`.home-tabs [data-home-tab=${m}]`);
+      };
+
       await page.goto(base);
+      await page.waitForSelector('#connector-drawer .platform-card', {state:'attached'});
+      await page.waitForTimeout(200);
+      // 抽屉未打开时不发验证码；打开连接抽屉后才拉取验证码。
+      assert.deepEqual(captchas,[]);
+      await openConnector(page, 'primary');
       await page.waitForSelector('#workbench-captcha[src]');
       assert.deepEqual(captchas,['primary']);
       assert.equal(await page.locator('.platform-card:visible').count(),1);
       if (mode==='primary') await shot('login');
       if (mode==='secondary') {
-        await page.click('[data-single-slot=secondary]');
+        await page.click('#connector-slot-switch [data-single-slot=secondary]');
         await page.waitForSelector('#workbench-captcha-secondary[src]');
         assert.deepEqual(captchas,['primary','secondary']);
         assert.equal(await page.locator('.platform-card:visible').count(),1);
@@ -75,19 +93,35 @@ if (output) fs.mkdirSync(output, {recursive:true});
         await page.waitForFunction(() => document.querySelector('#platform-template-secondary').options.length===2);
         await page.selectOption('#platform-template-secondary','tpl1');
         await page.waitForFunction(() => document.querySelector('#agent-name').value==='模拟模板');
-        await page.click('[data-home-mode=report]');
-        await page.click('[data-home-mode=sql_benchmark]');
+        await closeConnector(page);
+        await pickModeTab('report');
+        await pickModeTab('sql_benchmark');
+        await openConnector(page, 'primary');
         assert.equal(await page.isVisible('#platform-card-secondary'),true);
       } else {
         if (mode==='dual_agent') {
-          await page.click('[data-home-mode=dual_agent]');
+          await closeConnector(page);
+          await pickModeTab('dual_agent');
+          await openConnector(page, 'primary');
           assert.equal(await page.locator('.platform-card:visible').count(),2);
           await login(true);
         }
-        if (mode==='report') await page.click('[data-home-mode=report]');
+        if (mode==='report') {
+          await closeConnector(page);
+          await pickModeTab('report');
+          await openConnector(page, 'primary');
+        }
         await login(false);
       }
+      await closeConnector(page);
       await page.click('#new-run');
+      await page.locator('#wizard.show').waitFor();
+      // 步骤 1：模式与平台就绪检查 → 下一步
+      if (mode === 'dual_agent' || mode === 'report' || mode === 'secondary') {
+        const expected = mode === 'dual_agent' ? 'dual_agent' : (mode === 'report' ? 'report' : 'sql_benchmark');
+        await page.click(`#wizard [data-run-mode=${expected}]`);
+      }
+      await page.click('#wizard-next'); // → 步骤 2：题目范围
       if (mode!=='report') {
         await page.selectOption('#scope','custom');
         await page.fill('#case-ids','CX-001');
@@ -97,10 +131,21 @@ if (output) fs.mkdirSync(output, {recursive:true});
       }
       assert.equal(sessions.length,0);
       await shot(mode);
+      if (mode==='primary') {
+        // 指定题号校验发生在确认时：先填不存在的题号，确认应报错且不建会话
+        await page.fill('#case-ids','CX04');
+        await page.click('#confirm');
+        await page.getByText('题号必须存在且不能重复').waitFor();
+        assert.equal(sessions.length,0);
+        await page.fill('#case-ids','CX-001');
+      }
+      await page.click('#wizard-next'); // → 步骤 3：命名与确认
+      await page.locator('[data-wizard-step="3"]').waitFor();
       if (mode==='secondary') {
         const other = await page.context().newPage();
         await other.goto(base);
-        await other.click('[data-single-slot=secondary]');
+        await other.click('[data-connector-slot=primary]');
+        await other.click('#connector-slot-switch [data-single-slot=secondary]');
         await other.waitForFunction(() => document.querySelector('#platform-template-secondary').value==='tpl1');
         await other.selectOption('#platform-template-secondary','');
         await other.waitForFunction(() => document.querySelector('#agent-name').value==='通用工作空间（B）');
@@ -110,14 +155,17 @@ if (output) fs.mkdirSync(output, {recursive:true});
         assert.equal(sessions.length,0);
         assert.equal(runs.length,0);
         await page.click('#cancel');
+        await other.close().catch(() => {});
+        // 重新打开连接抽屉恢复模板
+        await page.click('[data-connector-slot=primary]');
+        await page.click('#connector-slot-switch [data-single-slot=secondary]');
         await page.selectOption('#platform-template-secondary','tpl1');
+        await page.waitForFunction(() => document.querySelector('#agent-name').value==='模拟模板');
+        await page.click('#connector-close');
         await page.click('#new-run');
-      }
-      if (mode==='primary') {
-        await page.fill('#case-ids','CX04');
-        await page.click('#confirm');
-        await page.getByText('题号必须存在且不能重复').waitFor();
-        assert.equal(sessions.length,0);
+        await page.locator('[data-wizard-step="1"]').waitFor();
+        await page.click('#wizard-next');
+        await page.locator('#case-ids').waitFor();
         await page.fill('#case-ids','CX-001');
       }
       await page.evaluate(() => { document.querySelector('#confirm').click(); document.querySelector('#confirm').click(); });
@@ -147,6 +195,7 @@ if (output) fs.mkdirSync(output, {recursive:true});
       console.log('PASS',mode,sessions.length,'sessions, one run, clean console/network');
       await context.close();
     }
+
     const overview = await browser.newPage();
     overview.setDefaultTimeout(5000);
     let status = 'PENDING';
@@ -177,8 +226,10 @@ if (output) fs.mkdirSync(output, {recursive:true});
     }}));
     await disabled.goto(base);
     await disabled.click('#new-run');
-    assert.equal(await disabled.isVisible('#single-slot-switch'),false);
-    assert.equal(await disabled.isDisabled('[data-run-mode=report]'),true);
+    await disabled.locator('#wizard.show').waitFor();
+    // 平台禁用时报告模式不可选，默认回退到 SQL 核验；不拉验证码
+    assert.equal(await disabled.isDisabled('#wizard [data-run-mode=report]'),true);
+    await disabled.click('#wizard-next');
     assert.equal(await disabled.inputValue('#scope'),'sequential10');
     assert.equal(captchaCount,0);
     await disabled.close();
@@ -212,10 +263,14 @@ if (output) fs.mkdirSync(output, {recursive:true});
       await route.abort('failed');
     });
     await retry.goto(base);
-    await retry.click('[data-home-mode=dual_agent]');
+    await retry.click('[data-home-tab=dual_agent]');
     await retry.click('#new-run');
+    await retry.locator('#wizard.show').waitFor();
+    await retry.click('#wizard [data-run-mode=dual_agent]');
+    await retry.click('#wizard-next');
     await retry.selectOption('#scope','adhoc');
     await retry.fill('#adhoc-text','模拟题');
+    await retry.click('#wizard-next');
     await retry.click('#confirm');
     await retry.waitForSelector('#start-error:not(:empty)');
     assert.deepEqual(slots.map(x=>x.slot),['primary','secondary']);

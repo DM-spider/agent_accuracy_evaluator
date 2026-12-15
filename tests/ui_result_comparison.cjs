@@ -11,7 +11,22 @@ const {chromium} = require('playwright');
     page.on('pageerror', error => errors.push(error.message));
     const css = fs.readFileSync(path.resolve('evaluator/static/styles.css'), 'utf8');
     await page.setContent(`<html lang="zh-CN"><head><style>${css}</style></head><body><div class="page" data-page="case"><div class="card"><div id="comparison"></div></div></div></body></html>`);
-    await page.addScriptTag({path: path.resolve('evaluator/static/app.js')});
+    // 零构建原生 ES Module：用页面内 blob/import map 方式加载 diff 模块（其依赖 api.js / copy.js）。
+    const read = rel => fs.readFileSync(path.resolve('evaluator/static/js', rel), 'utf8');
+    const apiSrc = read('api.js'), copySrc = read('copy.js'), diffSrc = read('components/diff.js');
+    await page.evaluate(({apiSrc, copySrc, diffSrc}) => new Promise((resolve, reject) => {
+      const apiUrl = URL.createObjectURL(new Blob([apiSrc], {type: 'text/javascript'}));
+      const copyUrl = URL.createObjectURL(new Blob([copySrc], {type: 'text/javascript'}));
+      const diffPatched = diffSrc.replace(/"\.\.\/api\.js"/g, JSON.stringify(apiUrl)).replace(/"\.\.\/copy\.js"/g, JSON.stringify(copyUrl));
+      const diffUrl = URL.createObjectURL(new Blob([diffPatched], {type: 'text/javascript'}));
+      import(diffUrl).then(mod => {
+        window.__diff = mod;
+        window.dimensionLabels = mod.dimensionLabels;
+        window.renderLlmDiff = mod.renderLlmDiff;
+        window.bindLlmDiff = mod.bindLlmDiff;
+        resolve();
+      }).catch(reject);
+    }), {apiSrc, copySrc, diffSrc});
     await page.evaluate(() => {
       const reason = '核验期间、统计范围与查询条件一致，完整内容应换行展示，不应被省略号截断。'.repeat(3);
       const dimensions = Object.fromEntries(Object.keys(dimensionLabels).map(key => [key, {status: key === 'numeric_accuracy' ? 'MISMATCH' : 'MATCH', reason}]));
